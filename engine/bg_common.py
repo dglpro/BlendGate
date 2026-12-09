@@ -26,9 +26,18 @@ CACHE_EXTENSIONS = {".abc", ".usd", ".usda", ".usdc", ".usdz", ".mdd", ".pc2",
 
 PROGRESS_PREFIX = "@@BG_EVENT@@ "
 MANIFEST = "manifest.sha256.json"
+PACKAGE_METADATA = "manifest.json"
+PACKAGE_OPTION_FIELDS = {
+    "bloatCleanup": ("beforeBytes", "afterBytes", "savedBytes", "orphansRemoved"),
+    "farmNormalization": ("normalizedOutputScenes", "renamedAssetCount"),
+}
 TILE_TOKENS = ("<UDIM>", "<UVTILE>")
 FRAME_NUMBER = re.compile(r"\d+(?!.*\d)", re.ASCII)
 INVALID_NAME = re.compile(r'[<>:"\\|?*\x00-\x1f]')
+FARM_UNSAFE = re.compile(r'[\s#%&?;!@$()\[\],\'"<>|*:\x00-\x1f\x7f]')
+FARM_CHAR = re.compile(r"[A-Za-z0-9._-]")
+FARM_RELATIVE = re.compile(r"[A-Za-z0-9._/-]+")
+WINDOWS_DRIVE = re.compile(r"^[A-Za-z]:")
 RESERVED_NAME = re.compile(r"^(CON|PRN|AUX|NUL|CONIN\$|CONOUT\$|COM[1-9¹²³]|LPT[1-9¹²³])(?:\.|$)", re.I)
 LEGACY_BLEND = re.compile(rb"BLENDER[_-][vV]([0-9])([0-9]{2})")
 EXTENDED_BLEND = re.compile(rb"BLENDER17-01[vV]([0-9]{2})([0-9]{2})")
@@ -203,15 +212,44 @@ def unsafe_name(name):
     return bool(INVALID_NAME.search(name) or RESERVED_NAME.match(name) or name.endswith((".", " ")))
 
 
-def safe_name(name, ascii_only):
+def unsafe_farm_path(path):
+    for token in TILE_TOKENS:
+        path = path.replace(token, "1001")
+    return bool(FARM_UNSAFE.search(WINDOWS_DRIVE.sub("", path, count=1)))
+
+
+def windows_farm_path(path):
+    if path.startswith("//"):
+        # Blender's loader uses native separators even for portable relative paths.
+        return path[2:3] in {"/", "\\"} or WINDOWS_DRIVE.match(path[2:]) is not None
+    return "\\" in path or WINDOWS_DRIVE.match(path) is not None
+
+
+def absolute_render_path(path):
+    return windows_farm_path(path) or absolute_path(path)
+
+
+def unsafe_render_path(path):
+    if path in {"", "//"}:
+        return False
+    relative = path[2:].replace("\\", "/")
+    return (not path.startswith("//") or absolute_render_path(path)
+            or FARM_RELATIVE.fullmatch(relative) is None or ".." in relative.split("/"))
+
+
+def safe_name(name, ascii_only, *, farm_safe=False, template=True):
     letters = str.maketrans("0123456789abcdef", "abcdefghijklmnop")
-    tokens = re.split(r"(<UDIM>|<UVTILE>)", name)
+    tokens = re.split(r"(<UDIM>|<UVTILE>)", name) if template else (name,)
+
+    def escaped(char):
+        if farm_safe and FARM_UNSAFE.fullmatch(char):
+            return "_"
+        if INVALID_NAME.fullmatch(char) or (ascii_only or farm_safe) and FARM_CHAR.fullmatch(char) is None:
+            return f"_u{format(ord(char), 'x').translate(letters)}_"
+        return char
+
     result = "".join(
-        piece if piece in TILE_TOKENS else "".join(
-            f"_u{format(ord(char), 'x').translate(letters)}_"
-            if INVALID_NAME.fullmatch(char) or (ascii_only and not re.fullmatch(r"[\w.-]", char, re.ASCII))
-            else char for char in piece
-        ) for piece in tokens
+        piece if template and piece in TILE_TOKENS else "".join(map(escaped, piece)) for piece in tokens
     ).rstrip(". ")
     if not result or RESERVED_NAME.match(result) or result.startswith("."):
         result = "asset_" + result
@@ -266,6 +304,16 @@ def manifest_entries(manifest):
     if entry not in records or Path(entry).suffix.casefold() != ".blend":
         raise ValueError("清单指定的入口工程未列入文件列表。")
     return records, entry
+
+
+def package_options(manifest):
+    options = {}
+    for key, counters in PACKAGE_OPTION_FIELDS.items():
+        value = (manifest or {}).get(key)
+        if (isinstance(value, dict) and type(value.get("enabled")) is bool
+                and all(type(value.get(field)) is int and value[field] >= 0 for field in counters)):
+            options[key] = value
+    return options
 
 
 def checked_manifest(root, *, check_hashes=True, preverified_manifest=None, known_hashes=None,

@@ -268,7 +268,7 @@ def render_report(path, result, studio, project, project_label=None, lang="zh-CN
     mode = tr("ZIP 包" if integrity else "文件夹")
     sizes = f"{scene['resolution_x']} × {scene['resolution_y']}" if "resolution_x" in scene else "—"
     frames_range = tr("{start} 至 {end}", start=scene["frame_start"], end=scene["frame_end"]) if "frame_start" in scene else "—"
-    overview = facts([
+    overview_rows = [
         ("项目名称", h(project)), ("工程文件", display_path(Path(result["entry"]).name)),
         ("Blender 版本", h(scene.get("blender_version", result.get("blender_version", "—")))),
         ("渲染引擎", h(engine)), ("分辨率", h(sizes)), ("帧范围", h(frames_range)),
@@ -276,7 +276,17 @@ def render_report(path, result, studio, project, project_label=None, lang="zh-CN
         ("显示色彩", h(value_label(scene.get("color_management"), lang))),
         ("交付方式", mode), ("资源总数", f"{len(audit.get('references', [])):,}"),
         ("总体积", f"<code>{bytes_total:,}</code> {tr('字节')}"),
-    ], tr)
+    ]
+    cleanup = acceptance.get("bloatCleanup") or result.get("bloatCleanup") or {}
+    if cleanup.get("enabled"):
+        overview_rows.append(("隔离瘦身", h(tr("节省 {bytes} 字节 · 清理 {count} 个孤立数据块",
+                                             bytes=f"{cleanup['savedBytes']:,}", count=f"{cleanup['orphansRemoved']:,}"))))
+    farm = acceptance.get("farmNormalization") or result.get("farmNormalization") or {}
+    if farm.get("enabled"):
+        overview_rows.append(("农场规范", h(tr("规范 {scenes} 个场景输出 · 重命名 {assets} 项资源",
+                                             scenes=f"{farm['normalizedOutputScenes']:,}",
+                                             assets=f"{farm['renamedAssetCount']:,}"))))
+    overview = facts(overview_rows, tr)
     issues = result["issues"]
     counts = Counter(row["severity"] for row in issues)
     status = result["status"] if result["status"] in STATUS_LABELS else "ERROR"
@@ -287,8 +297,13 @@ def render_report(path, result, studio, project, project_label=None, lang="zh-CN
         conclusion = tr("{inspection}，发现 {fail} 项阻断、{warn} 项警告、{info} 条提示，处理建议见下表。",
                         inspection=inspection_text, fail=counts["FAIL"], warn=counts["WARN"], info=counts["INFO"])
     elif counts["WARN"] or counts["INFO"]:
-        conclusion = tr("{inspection}，未发现阻断项（{warn} 条警告、{info} 条提示）。",
-                        inspection=inspection_text, warn=counts["WARN"], info=counts["INFO"])
+        if lang == "zh-CN":
+            notes = "、".join(label for count, label in ((counts["WARN"], f"{counts['WARN']} 条警告"),
+                                                       (counts["INFO"], f"{counts['INFO']} 条提示")) if count)
+            conclusion = f"{inspection_text}，未发现阻断项（含 {notes}）。"
+        else:
+            conclusion = tr("{inspection}，未发现阻断项（{warn} 条警告、{info} 条提示）。",
+                            inspection=inspection_text, warn=counts["WARN"], info=counts["INFO"])
     else:
         conclusion = tr("{inspection}，未发现阻断、警告或提示项。", inspection=inspection_text)
     stamp = f'<p class="stamp {status}">{h(tr(STATUS_LABELS[status]))}</p><p>{h(conclusion)}</p>'

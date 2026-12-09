@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Containment, linked geometry, manifest, and visual acceptance gates."""
 
 from concurrent.futures import ThreadPoolExecutor
@@ -14,7 +15,7 @@ import numpy as np
 
 from bg_audit import audit, issue, sequence_strips
 from bg_common import (MANIFEST, PROGRESS_PREFIX, blender_command, blender_env, checked_manifest, event,
-                       generate_diff_heatmap, load_json, open_scene, read_rgb, rgb_difference, runtime_directory,
+                       generate_diff_heatmap, load_json, open_scene, package_options, read_rgb, rgb_difference, runtime_directory,
                        write_diff_heatmap, write_json)
 
 WARNING = re.compile(r"Cannot read|not found|Unable to open|\bMissing\b|Error loading|failed to (?:open|load)", re.I)
@@ -300,13 +301,14 @@ def verify(entry, root, out, options, source_audit=None, baseline_frames=None, i
                                               allowed_extra=zip_integrity.get("extra_files", ()),
                                               verified_hashes=verified_hashes)
     delivery = audit(entry, package_root=root, hash_cache=verified_hashes if manifest else None)
+    metadata = package_options(manifest)
     issues = [*initial_issues, *manifest_issues, *delivery["issues"]]
     source_geometry = source_audit.get("geometry") if source_audit else None
     if any(row["code"] == "VERSION_INCOMPATIBLE" for row in issues):
         return {"delivery_audit": delivery, "package_root": str(root), "source_geometry": source_geometry,
                 "render_options": options, "issues": issues, "manifest": manifest, "renders": {},
                 "selected_frames": [], "unselected_missing_frames": [], "visual_skipped": True,
-                "visual_skip_reason": "工程版本门禁未通过。"}
+                "visual_skip_reason": "工程版本门禁未通过。", **metadata}
     bundled = any(ref.get("bundled_replacement") for ref in
                   (source_audit or {}).get("references", []))
     issues.extend(compare_geometry(source_geometry, delivery["geometry"], check_library_count=not bundled))
@@ -373,4 +375,4 @@ def verify(entry, root, out, options, source_audit=None, baseline_frames=None, i
                                 suggestion="打开定位日志，核对受影响的文件与材质。"))
     return {"package_root": str(root), "delivery_audit": delivery, "source_geometry": source_geometry,
             "manifest": manifest, "issues": issues, "selected_frames": frames, "unselected_missing_frames": unsampled,
-            "renders": renders, "visual_skipped": bool(skip_reason), "visual_skip_reason": skip_reason}
+            "renders": renders, "visual_skipped": bool(skip_reason), "visual_skip_reason": skip_reason, **metadata}

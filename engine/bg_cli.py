@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Unified BlendGate entry point for Blender background mode."""
 
 import argparse
@@ -14,7 +15,7 @@ sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from bg_common import (MANIFEST, BlendVersionIncompatible, arguments, blend_header, check_blend_version, event,
-                       inside, load_json, runtime_directory, status_of, utc_now, walk_files, write_json)
+                       inside, load_json, package_options, runtime_directory, status_of, utc_now, walk_files, write_json)
 
 
 def positive(value):
@@ -96,6 +97,9 @@ def parse(argv):
     relink_apply.add_argument("--ascii", action="store_true")
     relink_apply.add_argument("--studio-name", default="BlendGate")
     relink_apply.add_argument("--project-code")
+    for command in (pack, relink_apply):
+        command.add_argument("--purge-orphans", action="store_true")
+        command.add_argument("--farm-safe", action="store_true")
     diff = commands.add_parser("diff")
     diff.add_argument("--left", type=Path, required=True)
     diff.add_argument("--right", type=Path, required=True)
@@ -411,7 +415,10 @@ def run_relink(args, out, result):
             result["acceptance"] = audit_without_render(complete_inventory, entry.parent, result["issues"], "工程版本门禁未通过。")
             acceptance_report(out, result, args.studio_name, entry.stem, args.project_code, args.lang)
         return complete(out, result)
-    package = build(complete_inventory, out / "package", args.ascii, replacements)
+    package = build(complete_inventory, out / "package", args.ascii, replacements,
+                    purge_orphans=args.purge_orphans, farm_safe=args.farm_safe)
+    metadata = package_options(package["manifest"])
+    result.update(metadata)
     delivery, root = Path(package["entry"]), Path(package["root"])
     repaired = {(row["ref_id"], row["missing_path"]) for row in package["recovered"]}
     for key in replacements.keys() - repaired:
@@ -440,7 +447,7 @@ def run_relink(args, out, result):
     write_json(out / "audit.json", inventory)
     report = {"schema_version": 1, "status": result["status"], "entry": str(delivery), "source": str(entry),
               "selected_count": len(replacements), "applied_count": len(repaired), "applied": package["recovered"],
-              "unapplied": rejected, "issues": issues, "manifest": package["manifest"]}
+              "unapplied": rejected, "issues": issues, "manifest": package["manifest"], **metadata}
     write_json(out / "relink_report.json", report)
     result["relink_report"] = str(out / "relink_report.json")
     if args.verify:
@@ -551,8 +558,10 @@ def run(args):
                     write_json(out / "audit.json", source)
                     acceptance_report(out, result, args.studio, args.project or entry.stem, args.project_label, args.lang)
                     return complete(out, result)
-                package = build(source, out / "package", args.ascii)
+                package = build(source, out / "package", args.ascii,
+                                purge_orphans=args.purge_orphans, farm_safe=args.farm_safe)
                 result["mapping"] = package["mapping"]
+                result.update(package_options(package["manifest"]))
                 initial.extend(package["issues"])
                 delivery, root = Path(package["entry"]), Path(package["root"])
             else:
@@ -569,6 +578,7 @@ def run(args):
             inventory = acceptance["delivery_audit"]
             result.update(acceptance=acceptance, issues=acceptance["issues"],
                           status=status_of(acceptance["issues"]), render_options=options)
+            result.update(package_options(acceptance["manifest"]))
         write_json(out / "audit.json", {**inventory, **({"zip_integrity": integrity} if integrity else {})})
         if "acceptance" in result:
             acceptance_report(out, result, getattr(args, "studio", "BlendGate"),

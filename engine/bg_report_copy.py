@@ -1,6 +1,9 @@
 """Localizable copy for acceptance documents."""
 
 EN = {
+    "隔离瘦身": "Purge orphans", "农场规范": "Farm-safe",
+    "节省 {bytes} 字节 · 清理 {count} 个孤立数据块": "{bytes} bytes saved · {count} orphan datablocks removed",
+    "规范 {scenes} 个场景输出 · 重命名 {assets} 项资源": "{scenes} scene outputs normalized · {assets} assets renamed",
     "工程交付验收签收函": "Project Delivery Acceptance",
     "版本交付变更对照单": "Delivery Revision Comparison",
     "没有记录": "No findings", "工程内部状态": "Internal state", "未分类问题": "Other finding",

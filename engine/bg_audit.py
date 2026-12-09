@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Read-only inventory of Blender files and their dependency graph."""
 
 from collections import Counter, defaultdict
@@ -18,17 +19,25 @@ except ModuleNotFoundError as error:
         raise
 
 from bg_common import (
-    FRAME_NUMBER, IMAGE_EXTENSIONS, TILE_TOKENS, BlendVersionIncompatible, absolute_path, blend_header, event,
+    FRAME_NUMBER, IMAGE_EXTENSIONS, TILE_TOKENS, BlendVersionIncompatible, absolute_path, absolute_render_path,
+    blend_header, event,
     exr_metadata, file_signature, image_metadata, inside, open_scene, path_key,
     portable_parts, resolve_path, safe_name, sequence_files, sequence_name, sequence_siblings, sha256, snapshot_digest,
-    tile_file, unc_path, unsafe_name,
-    uv_tiles, walk_files,
+    tile_file, unc_path, unsafe_farm_path, unsafe_name,
+    uv_tiles, walk_files, windows_farm_path,
 )
 
 FILE_TYPES = {
     "IMAGE": "images", "VDB": "volumes", "CACHE": "cache_files",
     "FONT": "fonts", "SOUND": "sounds", "MOVIE_CLIP": "movieclips",
 }
+
+ORPHAN_COLLECTIONS = ("images", "materials", "meshes", "node_groups", "actions", "textures", "objects")
+DATA_SOCKETS = {"Normal", "Roughness", "Metallic", "Bump", "Displacement", "Specular", "Specular IOR Level",
+                "Alpha", "Coat Roughness", "Height"}
+DATA_NODES = {"ShaderNodeNormalMap", "ShaderNodeBump", "ShaderNodeDisplacement"}
+COLOR_SOCKETS = {"Base Color", "Emission Color"}
+SIMULATION_MODIFIERS = {"FLUID", "CLOTH", "SOFT_BODY", "DYNAMIC_PAINT", "PARTICLE_SYSTEM"}
 
 FIXES = {
     "LIBRARY_MISSING": "补齐引用的 .blend 文件，恢复集合或数据块链接。",
@@ -87,6 +96,21 @@ def library_path(lib, entry, seen=()):
     return resolve_path(lib.filepath, parent, real=False)
 
 
+def library_users():
+    libraries = {lib: getattr(lib, "users_id", None) for lib in bpy.data.libraries}
+    if any(users is None for users in libraries.values()):
+        legacy_users = defaultdict(list)
+        for block in bpy.data.user_map():
+            if block.library in libraries:
+                legacy_users[block.library].append(block)
+        return {lib: legacy_users[lib] if users is None else users for lib, users in libraries.items()}
+    return libraries
+
+
+def datablock_key(block):
+    return block.bl_rna.identifier, block.name
+
+
 def datablocks(local=False):
     for lib in bpy.data.libraries:
         if lib.filepath and (not local or lib.parent is None):
@@ -124,6 +148,173 @@ def point_caches():
         world = scene.rigidbody_world
         if world and world.point_cache:
             yield scene, "rigid", scene.name, 0, world.point_cache
+
+
+def local_orphans(collections=ORPHAN_COLLECTIONS):
+    for name in collections:
+        for block in getattr(bpy.data, name):
+            if name == "images" and block.source == "VIEWER":
+                continue  # Render and compositor viewers are Blender's runtime buffers.
+            if block.library is None and block.users == 0 and not block.use_fake_user:
+                yield name, block
+
+
+def empty_orphan_counts():
+    return dict.fromkeys((*ORPHAN_COLLECTIONS, "totalCount", "reclaimablePackedBytes"), 0)
+
+
+def orphan_inventory():
+    for collection, block in local_orphans():
+        packed_bytes = 0
+        if collection == "images" and not block.is_missing:
+            packed = [entry.packed_file for entry in block.packed_files]
+            if not packed:
+                packed = [block.packed_file]
+            packed_bytes = sum(item.size for item in packed if item)
+        yield datablock_key(block), collection, packed_bytes
+
+
+def orphan_counts(inventory):
+    result = empty_orphan_counts()
+    for _, collection, packed_bytes in inventory:
+        result[collection] += 1
+        result["totalCount"] += 1
+        result["reclaimablePackedBytes"] += packed_bytes
+    return result
+
+
+def oversized_textures():
+    for image in bpy.data.images:
+        if image.is_missing or image.type in {"RENDER_RESULT", "COMPOSITING"}:
+            continue
+        width, height = image.size
+        if max(width, height) > 4096:
+            yield {"name": image.name, "width": width, "height": height, "path": image.filepath}
+
+
+def color_space_uses(owner, by_image, data_images):
+    for material in bpy.data.materials:
+        if material.node_tree is None:
+            continue
+        pending = [material.node_tree]
+        seen = set()
+        while pending:
+            tree = pending.pop()
+            if tree.as_pointer() in seen:
+                continue
+            seen.add(tree.as_pointer())
+            pending.extend(node.node_tree for node in reversed(tree.nodes[:])
+                           if node.type == "GROUP" and node.node_tree)
+            for link in tree.links:
+                node, target = link.from_node, link.to_node
+                if not link.is_valid or link.is_muted or node.bl_idname != "ShaderNodeTexImage" or not node.image:
+                    continue
+                socket = link.to_socket.name
+                image = node.image
+                identity = (image.name, str(library_path(image.library, owner)))
+                expected = None
+                if socket in DATA_SOCKETS or target.bl_idname in DATA_NODES:
+                    expected = "Non-Color"
+                    data_images.add(identity)
+                elif socket in COLOR_SOCKETS:
+                    expected = "sRGB"
+                current = image.colorspace_settings.name
+                if (expected, current) in {("Non-Color", "sRGB"), ("sRGB", "Non-Color")}:
+                    row = {"material": material.name, "node": node.name, "image": image.name, "current": current,
+                           "expected": expected, "socket": socket}
+                    by_image.setdefault((identity, *row.values()), row)
+
+
+def cache_has_files(raw, owner, *, point_cache=False):
+    if not raw:
+        return False
+    directory = resolve_path(raw, owner, real=False)
+    return any((not point_cache or file.suffix.casefold() == ".bphys") and file.is_file()
+               for file in walk_files(directory))
+
+
+def unbaked_simulations(entry):
+    seen = set()
+    for obj, kind, component, _, cache in point_caches():
+        if kind == "rigid":
+            continue
+        if kind == "paint":
+            mod = obj.modifiers.get(component[0])
+        elif kind == "particle":
+            mod = next((item for item in obj.modifiers if item.type == "PARTICLE_SYSTEM"
+                        and item.particle_system and item.particle_system.name == component), None)
+        else:
+            mod = obj.modifiers.get(component)
+        if not mod or mod.type not in SIMULATION_MODIFIERS:
+            continue
+        key = (obj, mod.name)
+        if key in seen:
+            continue
+        owner = library_path(obj.library, entry)
+        if kind == "fluid":
+            unbaked = not cache.has_cache_baked_data or not cache_has_files(cache.cache_directory, owner)
+        else:
+            unbaked = not cache.is_baked or (cache.use_external and not cache_has_files(cache.filepath, owner, point_cache=True))
+        if unbaked:
+            seen.add(key)
+            yield {"object": obj.name, "modifier": mod.name, "type": mod.type}
+
+
+def hygiene_summary(orphans, oversized=(), colors=(), simulations=()):
+    result = {"orphans": orphans, "oversizedTextures": list(oversized), "colorSpaceIssues": list(colors),
+              "unbakedSimulations": list(simulations)}
+    count = orphans["totalCount"] + sum(len(result[key]) for key in
+                                       ("oversizedTextures", "colorSpaceIssues", "unbakedSimulations"))
+    return {**result, "issueCount": count, "status": "WARN" if count else "PASS"}
+
+
+def farm_safety(references=(), outputs=None, package_root=None):
+    counts = dict.fromkeys(("nonAsciiPaths", "unsafeCharsPaths", "absoluteOutputPaths", "windowsAbsoluteAssets"), 0)
+    findings = []
+    seen = set()
+
+    def add(kind, path, *, owner=None, **context):
+        key = (kind, path, context.get("scene"), owner)
+        if key in seen:
+            return
+        seen.add(key)
+        counts[kind] += 1
+        if len(findings) < 100:
+            findings.append({"kind": kind, "path": path, **context})
+
+    def inspect(path, **context):
+        if not path.isascii():
+            add("nonAsciiPaths", path, **context)
+        if unsafe_farm_path(path):
+            add("unsafeCharsPaths", path, **context)
+
+    def relative_file(path, owner):
+        if not path:
+            return None
+        path = Path(path)
+        for root in (package_root, owner.parent):
+            if root and path.is_relative_to(root):
+                return path.relative_to(root).as_posix()
+        return path.as_posix()
+
+    for ref in references:
+        raw = ref["raw"]
+        owner = Path(ref["owner"])
+        if ref["packed"]:
+            continue
+        inspect(raw, asset=ref["name"], owner=owner if raw.startswith("//") else None)
+        if windows_farm_path(raw):
+            add("windowsAbsoluteAssets", raw, asset=ref["name"])
+        for resolved in (ref["resolved"], *(file["real_path"] for file in ref["files"])):
+            path = relative_file(resolved, owner)
+            if path and path != raw.removeprefix("//").replace("\\", "/"):
+                inspect(path, asset=ref["name"])
+    for (owner, name), path in (outputs or {}).items():
+        inspect(path, scene=name, owner=owner)
+        if absolute_render_path(path):
+            add("absoluteOutputPaths", path, scene=name, owner=owner)
+    count = sum(counts.values())
+    return {**counts, "findings": findings, "issueCount": count, "status": "WARN" if count else "PASS"}
 
 
 def frame_ranges(scenes, inherited):
@@ -747,11 +938,13 @@ def incompatible_audit(entry, header, version, error):
     return {"entry": str(entry), "owners": [str(entry)], "entry_bytes": entry.stat().st_size,
             "geometry": {}, "scene_meta": {"blender_version": version, "blend_file_version": saved_version,
                                           "is_compressed_blend": header.compression is not None},
-            "references": [], "issues": [version_issue(error, entry)], "size": {}}
+            "references": [], "issues": [version_issue(error, entry)], "size": {},
+            "hygiene": hygiene_summary(empty_orphan_counts()), "farmSafety": farm_safety()}
 
 
 def audit(entry, package_root=None, replacements=None, *, hash_cache=None):
     entry = Path(entry).resolve()
+    package_root = Path(package_root).resolve() if package_root is not None else None
     replacements = replacements or {}
     header = blend_header(entry)
     try:
@@ -762,6 +955,9 @@ def audit(entry, package_root=None, replacements=None, *, hash_cache=None):
     ranges = frame_ranges(bpy.data.scenes, ())
     meta = scene_meta(scene, header)
     visible = scan_usage(entry)
+    local_spares, linked_users = {}, defaultdict(set)
+    oversized, colors, simulations, outputs = {}, {}, {}, {}
+    data_images = set()
     records = {}
     owners = {}
     issues = []
@@ -786,15 +982,18 @@ def audit(entry, package_root=None, replacements=None, *, hash_cache=None):
             for use_key, usage in scan_usage(owner).items():
                 for k, values in usage.items():
                     visible[use_key][k].update(values)
+        local_spares[key] = list(orphan_inventory())
+        for found in oversized_textures():
+            oversized.setdefault(tuple(found.values()), found)
+        color_space_uses(owner, colors, data_images)
+        for found in unbaked_simulations(owner):
+            simulations.setdefault(tuple(found.values()), found)
+        for item in bpy.data.scenes:
+            if item.library is None:
+                outputs[(key, item.name)] = item.render.filepath
         active_ranges = frame_ranges(bpy.data.scenes, ranges)
         object_users = find_object_users()
-        libraries = {lib: getattr(lib, "users_id", None) for lib in bpy.data.libraries}
-        if any(users is None for users in libraries.values()):
-            legacy_users = defaultdict(list)
-            for block in bpy.data.user_map():
-                if block.library in libraries:
-                    legacy_users[block.library].append(block)
-            libraries = {lib: legacy_users[lib] if users is None else users for lib, users in libraries.items()}
+        libraries = library_users()
         known_raw = set()
         known_library_paths = set()
         for kind, item, parent, _ in datablocks():
@@ -822,6 +1021,7 @@ def audit(entry, package_root=None, replacements=None, *, hash_cache=None):
                 dependency = Path(candidate or ref["resolved"])
                 if (candidate or row["exists"]) and (package_root is None or inside(dependency, package_root)):
                     pending.append(dependency)
+                    linked_users[path_key(dependency)].update(map(datablock_key, libraries[item]))
         for ref, item, property_name in special_bindings(owner):
             identify(ref)
             known_raw.update((ref["raw"], getattr(item, property_name), *ref.pop("alternate_raw", [])))
@@ -899,9 +1099,15 @@ def audit(entry, package_root=None, replacements=None, *, hash_cache=None):
                                     detail="资源存在，但无法读取其内容以计算指纹。"))
     issues.extend(check_references(references, package_root or entry.parent, package_root is not None))
     unique = {(i["code"], i["path"], i["name"], i["detail"], tuple(i["frames"])): i for i in issues}
+    color_findings = {tuple(row.values()): row for key, row in colors.items()
+                      if row["expected"] == "Non-Color" or key[0] not in data_images}
+    orphans = orphan_counts(row for key, inventory in local_spares.items() for row in inventory
+                            if row[0] not in linked_users.get(key, ()))
     return {"entry": str(entry), "owners": list(owners.values()), "geometry": snapshot, "scene_meta": meta,
             "references": references, "issues": list(unique.values()), "size": size_breakdown(references, owners),
-            "entry_bytes": entry.stat().st_size}
+            "entry_bytes": entry.stat().st_size,
+            "hygiene": hygiene_summary(orphans, oversized.values(), color_findings.values(), simulations.values()),
+            "farmSafety": farm_safety(references, outputs, package_root)}
 
 
 def check_references(refs, root, verify):

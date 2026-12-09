@@ -1,6 +1,8 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Copy dependencies and rewrite paths in a new delivery tree."""
 
 from collections import defaultdict
+from functools import partial
 import hashlib
 from pathlib import Path, PurePosixPath
 import os
@@ -11,10 +13,12 @@ from zipfile import ZipFile
 
 import bpy
 
-from bg_audit import USD_ASSET, USD_SUFFIXES, datablocks, identify, issue, special_bindings
-from bg_common import (MANIFEST, FileDigest, blender_relative, event, file_signature, inside, map_file_checks,
-                       open_scene, path_digest, path_key, portable_parts, safe_name, sha256, snapshot_digest,
-                       utc_now, walk_files, write_json)
+from bg_audit import (USD_ASSET, USD_SUFFIXES, datablock_key, datablocks, identify, issue, library_path, library_users,
+                      local_orphans, orphan_inventory, special_bindings)
+from bg_common import (FARM_RELATIVE, MANIFEST, PACKAGE_METADATA, FileDigest, blender_relative, event, file_signature,
+                       inside, map_file_checks, open_scene, path_digest, path_key, portable_parts, safe_name,
+                       sha256, snapshot_digest,
+                       unsafe_render_path, utc_now, walk_files, write_json)
 
 MAPPING = "path_mapping.json"
 
@@ -69,6 +73,91 @@ def copy_asset(source, destination, copied, expected=None):
     copied[key] = (destination, FileDigest(digest, file_signature(info)))
 
 
+def save_copy(destination):
+    # An extra user keeps an ID in the save and is discarded on reload.
+    # This preserves spare data and its original fake-user setting.
+    collections = (prop.identifier for prop in bpy.data.bl_rna.properties if prop.type == "COLLECTION")
+    retained = [block for _, block in local_orphans(collections) if not block.is_embedded_data]
+    try:
+        for block in retained:
+            block.use_extra_user = True
+        if bpy.ops.wm.save_as_mainfile(filepath=str(destination), relative_remap=False, copy=True,
+                                      compress=False) != {"FINISHED"} or not destination.is_file():
+            raise OSError(f"无法保存交付工程：{destination}")
+    finally:
+        for block in retained:
+            block.use_extra_user = False
+
+
+def purge_copy_orphans(linked_users):
+    if not hasattr(bpy.data, "orphans_purge"):
+        raise RuntimeError("当前 Blender 版本不支持仅清理本地孤立数据块。")
+    # An exported ID can have zero users when its library is opened on its own.
+    protected = [block for block in bpy.data.user_map()
+                 if block.library is None and not block.is_embedded_data and not block.use_fake_user
+                 and datablock_key(block) in linked_users] if linked_users else []
+    before = sum(key not in linked_users for key, _, _ in orphan_inventory())
+    try:
+        for block in protected:
+            block.use_fake_user = True
+        bpy.data.orphans_purge(do_local_ids=True, do_linked_ids=False, do_recursive=True)
+    finally:
+        for block in protected:
+            block.use_fake_user = False
+    after = sum(key not in linked_users for key, _, _ in orphan_inventory())
+    return max(0, before - after)
+
+
+def finish_copy(destination, folder, *, purge_orphans, farm_safe, linked_users):
+    if not inside(destination, folder) or destination.is_symlink():
+        raise ValueError(f"交付工程越出暂存目录：{destination}")
+    open_scene(bpy, destination)
+    before_bytes = destination.stat().st_size
+    removed = purge_copy_orphans(linked_users) if purge_orphans else 0
+    normalized = 0
+    if farm_safe:
+        for _, item, _, prop in datablocks(local=True):
+            raw = getattr(item, prop)
+            if raw.startswith("//") and "\\" in raw:
+                setattr(item, prop, raw.replace("\\", "/"))
+        for binding, item, prop in special_bindings(destination, inventory=False):
+            raw = getattr(item, prop)
+            if (raw.startswith("//") and "\\" in raw
+                    and (binding["kind"] != "GEONODES_BAKE" or item.use_custom_path)):
+                setattr(item, prop, raw.replace("\\", "/"))
+        for scene in bpy.data.scenes:
+            if scene.library is not None:
+                continue
+            if unsafe_render_path(scene.render.filepath):
+                scene.render.filepath = "//render_output/frame_"
+                normalized += 1
+            elif scene.render.filepath.startswith("//"):
+                scene.render.filepath = scene.render.filepath.replace("\\", "/")
+    save_copy(destination)
+    return before_bytes, destination.stat().st_size, removed, normalized
+
+
+def asset_components(relative, ref, name_for, farm_safe):
+    parts = PurePosixPath(relative).parts
+    if not parts or PurePosixPath(relative).is_absolute() or ".." in parts:
+        raise ValueError(f"缓存中的路径无效：{relative}")
+    if farm_safe or not ref.get("strip_images"):
+        if farm_safe and ref.get("strip_images"):
+            # A VSE element is a single filename. Do not reinterpret a
+            # backslash or drive prefix as a directory under the strip root.
+            if len(parts) != 1 or "\\" in relative or ":" in relative:
+                raise ValueError(f"图像序列文件名不安全：{relative}")
+        else:
+            portable_parts(relative)
+    if farm_safe or ref.get("strip_images"):
+        portable = tuple(map(name_for, parts))
+        # These names are looked up by Blender's cache IDs and indexes.
+        if ref["kind"] in {"POINT_CACHE", "GEONODES_BAKE"} and portable != parts:
+            raise ValueError(f"渲染农场无法安全改名此烘焙缓存文件：{relative}")
+        return portable
+    return parts
+
+
 def rewrite_usd_layer(document, destination, paths):
     if not any(old != new for old, new in paths.items()):
         if document != destination:
@@ -101,18 +190,19 @@ def rewrite_usd_layer(document, destination, paths):
         raise OSError(f"无法保存 USD 层：{destination.name}")
 
 
-def package_usd(source, output, children, replacements, ascii_only, folder, copied, mappings, recovered):
+def package_usd(source, output, children, replacements, name_for, folder, copied, mappings, recovered,
+                *, renamed=None, expected=None):
     # Each root owns its relocated USD graph so independent roots never share rewrite state.
     seen = set()
     family = output.parent
 
-    def export(document, target, asset_root):
+    def export(document, target, asset_root, expected=None):
         if target in seen:
             return
         seen.add(target)
         refs = children.get(path_key(document), ())
         if not refs:
-            copy_asset(document, target, copied)
+            copy_asset(document, target, copied, expected)
             return
         if document.suffix.casefold() != ".usdz":
             paths = relocate(refs, target, asset_root)
@@ -160,15 +250,18 @@ def package_usd(source, output, children, replacements, ascii_only, folder, copi
         for ref in refs:
             original = Path(ref["lexical"])
             root = asset_root / path_digest(original)
-            template = root / safe_name(original.name, ascii_only)
+            template = root / name_for(original.name, template=renamed is None or ref.get("usd_pattern", False))
             for row in ref["files"]:
                 selection = replacements.get((ref.get("ref_id"), row["path"]))
                 if not selection and not row["exists"]:
                     continue
                 actual = Path(selection or row["real_path"])
-                destination = root / safe_name(Path(row["path"]).name, ascii_only)
+                name = Path(row["path"]).name
+                destination = root / name_for(name)
+                if renamed is not None and destination.name != name:
+                    renamed.add((archive_target, destination.relative_to(asset_root) if archive_target else destination))
                 if actual.suffix.casefold() in USD_SUFFIXES:
-                    export(actual, destination, asset_root)
+                    export(actual, destination, asset_root, None if selection else row.get("sha256"))
                 else:
                     copy_asset(actual, destination, copied, None if selection else row.get("sha256"))
                 if selection:
@@ -186,11 +279,13 @@ def package_usd(source, output, children, replacements, ascii_only, folder, copi
                                  "package": template.relative_to(folder).as_posix(), "files": []})
         return paths
 
-    export(source, output, family / "usd_assets")
+    export(source, output, family / "usd_assets", expected)
 
 
-def build(audit, target, ascii_only=False, replacements=None):
+def build(audit, target, ascii_only=False, replacements=None, *, purge_orphans=False, farm_safe=False):
     replacements = replacements or {}
+    ascii_only = ascii_only or farm_safe
+    name_for = partial(safe_name, ascii_only=ascii_only, farm_safe=farm_safe, template=not farm_safe)
     target = Path(target).resolve()
     if target.exists():
         raise FileExistsError(f"交付目标已存在：{target}")
@@ -207,11 +302,15 @@ def build(audit, target, ascii_only=False, replacements=None):
     folder = target.parent / f".blendgate-pack-{uuid4().hex}"
     folder.mkdir()
     try:
-        outputs = {key: folder / "libraries" / path_digest(path) / safe_name(path.name, ascii_only)
+        outputs = {key: folder / "libraries" / path_digest(path) / name_for(path.name)
                    for key, path in owners.items()}
-        entry = folder / safe_name(source.name, ascii_only)
+        entry = folder / name_for(source.name)
         outputs[path_key(source)] = entry
         rewrites, copied = {}, {}
+        renamed = {(None, outputs[key]) for key, path in owners.items()
+                   if farm_safe and outputs[key].name != path.name and outputs[key] != entry}
+        case_paths = {}
+        linked_users = defaultdict(set)
         usd_children, usd_written = defaultdict(list), set()
         for ref in audit["references"]:
             if ref.get("usd_literal"):
@@ -234,13 +333,13 @@ def build(audit, target, ascii_only=False, replacements=None):
                 selection = replacements.get((ref["ref_id"], ref["files"][0]["path"]))
                 library = Path(selection or ref.get("bundled_replacement") or original)
                 destination = outputs.get(path_key(library), folder / "libraries" / path_digest(library)
-                                          / safe_name(library.name, ascii_only))
+                                          / name_for(library.name))
                 if selection and path_key(library) in outputs:
                     recovered.append({"ref_id": ref["ref_id"], "missing_path": ref["files"][0]["path"],
                                       "source": str(library), "package": destination.relative_to(folder).as_posix()})
             else:
                 family = folder / "assets" / path_digest(original)
-                name = safe_name(original.name, ascii_only)
+                name = name_for(original.name, template=not farm_safe or ref.get("source") == "TILED")
                 destination = family / name
                 if ref.get("implicit_cache"):
                     destination = outputs[owner].parent / f"blendcache_{outputs[owner].stem}"
@@ -259,22 +358,28 @@ def build(audit, target, ascii_only=False, replacements=None):
                     for actual, relative, record in assets:
                         if ref.get("directory"):
                             relative = relative or actual.name
-                            parts = PurePosixPath(relative).parts
-                            if not parts or PurePosixPath(relative).is_absolute() or ".." in parts:
-                                raise ValueError(f"缓存中的路径无效：{relative}")
-                            if ref.get("strip_images"):
-                                parts = tuple(safe_name(part, ascii_only) for part in parts)
-                            else:
-                                portable_parts(relative)
+                            parts = asset_components(relative, ref, name_for, farm_safe)
                             output = destination.joinpath(*parts)
                         else:
-                            output = family / safe_name(Path(row["path"]).name, ascii_only)
+                            relative = Path(row["path"]).name
+                            output = family / name_for(relative)
                         if not inside(output, folder):
                             raise ValueError(f"文件目标越出交付目录：{output.name}")
+                        if farm_safe:
+                            # Cache directories and strips can have several names that
+                            # collapse to the same path after underscores are applied.
+                            tail = output.relative_to(destination if ref.get("directory") else family)
+                            prior = case_paths.setdefault(str(output).casefold(), (relative, str(output)))
+                            if prior != (relative, str(output)):
+                                raise ValueError(f"渲染农场文件名发生冲突：{prior[0]} / {relative}")
+                            if tail.as_posix() != relative or (ref.get("directory") and not ref.get("strip_images")
+                                                              and destination.name != original.name):
+                                renamed.add((None, output))
                         if actual.suffix.casefold() in USD_SUFFIXES:
                             if output not in usd_written:
-                                package_usd(actual, output, usd_children, replacements, ascii_only,
-                                            folder, copied, mappings, recovered)
+                                package_usd(actual, output, usd_children, replacements, name_for,
+                                            folder, copied, mappings, recovered, renamed=renamed if farm_safe else None,
+                                            expected=None if selected else record.get("sha256"))
                                 usd_written.add(output)
                         else:
                             copy_asset(actual, output, copied, None if selected else record.get("sha256"))
@@ -297,6 +402,11 @@ def build(audit, target, ascii_only=False, replacements=None):
                 ref_id = identify({"owner": key, "kind": kind, "name": item.name})["ref_id"]
                 if ref_id in rewrites:
                     setattr(item, property_name, rewrites[ref_id][1])
+            if purge_orphans:
+                for lib, users in library_users().items():
+                    if lib.parent is None:
+                        library = path_key(library_path(lib, destination))
+                        linked_users[library].update(map(datablock_key, users))
             for binding, item, property_name in special_bindings(owner, inventory=False):
                 binding["owner"] = key
                 ref_id = identify(binding)["ref_id"]
@@ -309,16 +419,43 @@ def build(audit, target, ascii_only=False, replacements=None):
                     item.use_custom_path = True
                 if ref.get("strip_images"):
                     for element in item.elements:
-                        element.filename = safe_name(element.filename, ascii_only)
+                        element.filename = name_for(element.filename)
                 setattr(item, property_name, raw + "/" if ref.get("directory") else raw)
             destination.parent.mkdir(parents=True, exist_ok=True)
-            if bpy.ops.wm.save_as_mainfile(filepath=str(destination), relative_remap=False, copy=True,
-                                          compress=False) != {"FINISHED"} or not destination.is_file():
-                raise OSError(f"无法保存交付工程：{destination}")
+            save_copy(destination)
+
+        before_bytes = after_bytes = removed = normalized = 0
+        for destination in reversed(list(outputs.values())):
+            if purge_orphans or farm_safe:
+                before, after, deleted, scenes = finish_copy(
+                    destination, folder, purge_orphans=purge_orphans, farm_safe=farm_safe,
+                    linked_users=linked_users.get(path_key(destination), frozenset()))
+                before_bytes += before
+                after_bytes += after
+                removed += deleted
+                normalized += scenes
+            else:
+                size = destination.stat().st_size
+                before_bytes += size
+                after_bytes += size
+        metadata = {
+            "bloatCleanup": {"enabled": purge_orphans, "beforeBytes": before_bytes, "afterBytes": after_bytes,
+                             "savedBytes": max(0, before_bytes - after_bytes) if purge_orphans else 0,
+                             "orphansRemoved": removed},
+            "farmNormalization": {"enabled": farm_safe, "normalizedOutputScenes": normalized,
+                                  "renamedAssetCount": len(renamed) if farm_safe else 0},
+        }
 
         write_json(folder / MAPPING, {"schema_version": 1, "ascii": ascii_only, "references": mappings})
+        if purge_orphans or farm_safe:
+            write_json(folder / PACKAGE_METADATA, {"schema_version": 1, "entry": entry.relative_to(folder).as_posix(),
+                                                   **metadata})
         digests = {}
         manifest = manifest_contents(folder, entry, known_hashes=copied, digests=digests)
+        if farm_safe and any(FARM_RELATIVE.fullmatch(row["path"]) is None for row in manifest["files"]):
+            raise ValueError("交付包中仍有渲染农场不支持的文件名。")
+        if purge_orphans or farm_safe:
+            manifest.update(metadata)
         write_json(folder / MANIFEST, manifest)
         for attempt in range(15):
             try:
@@ -331,7 +468,7 @@ def build(audit, target, ascii_only=False, replacements=None):
     finally:
         if folder.exists():
             shutil.rmtree(folder, ignore_errors=True)
-    return {"entry": str(target / entry.name), "root": str(target), "mapping": mappings,
+    return {"entry": str(target / entry.name), "root": str(target), "mapping": mappings, **metadata,
             "manifest": manifest, "file_digests": {str(target / file): digest for file, digest in digests.items()},
             "issues": problems, "recovered": recovered}
 

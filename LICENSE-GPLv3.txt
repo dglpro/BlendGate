@@ -1,0 +1,27 @@
+GNU GENERAL PUBLIC LICENSE
+Version 3, 29 June 2007
+
+Copyright (C) 2007 Free Software Foundation, Inc. <https://fsf.org/>
+
+Notice for BlendGate Blender Bridge Scripts (`resources/engine/`):
+The Python bridge scripts in this directory that invoke Blender's `bpy` Python
+API are licensed under the GNU General Public License, Version 3.0 (GPL-3.0-or-later),
+in strict compliance with the Blender Foundation's GPL licensing policy.
+
+This program is free software: you can redistribute it and/or modify it under
+the terms of the GNU General Public License as published by the Free Software
+Foundation, either version 3 of the License, or (at your option) any later
+version.
+
+This program is distributed in the hope that it will be useful, but WITHOUT ANY
+WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS FOR A
+PARTICULAR PURPOSE. See the GNU General Public License for more details.
+
+You should have received a copy of the GNU General Public License along with
+this program. If not, see <https://www.gnu.org/licenses/gpl-3.0.txt>.
+
+Note on Separation:
+The standalone BlendGate desktop application (`BlendGate.exe` and `app.asar`),
+which communicates with Blender strictly out-of-process via command-line
+invocation and standard I/O / files, is a separate independent work governed by
+`BlendGate-LICENSE.txt` in the application root directory.

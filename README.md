@@ -58,8 +58,8 @@
 ### 版本说明与买断获取
 
 - **免费版（¥0 · 永久）**：不限次只读体检与资产卫生/农场预检、断链扫描预览、4 套内置演示工程全功能开放，免登录、无水印。
-- **个人版（¥99 · 买断）**：隔离打包与瘦身/农场规范、断链应用、ZIP 直验、版本对照、批量队列、A4 签收函 PDF；1 台设备，v1.x 免费升级。→ [前往爱发电获取个人版](https://afdian.com/item/c1307d18f49511f1b4c4525400c8052f)
-- **工作室版（¥199 · 买断）**：包含个人版全部功能 + 3 台设备授权 + A4 签收函自定义团队抬头；v1.x 免费升级。
+- **个人版（¥99 · 买断）**：隔离打包与瘦身/农场规范、断链应用、ZIP 直验、版本对照、批量队列、A4 签收函 PDF；1 台设备，v1.x 免费升级。→ [前往爱发电获取](https://afdian.com/item/c1307d18f49511f1b4c4525400c8052f)
+- **工作室版（¥199 · 买断）**：包含个人版全部功能 + 3 台设备授权 + A4 签收函自定义团队抬头；v1.x 免费升级。→ [前往爱发电获取](https://afdian.com/item/c1307d18f49511f1b4c4525400c8052f)
 - **官方爱发电主页**：https://afdian.com/a/dglpro（支持买断授权与开发赞助）
 
 ### 仓库内容与双层许可协议
@@ -121,8 +121,8 @@ Sending a `.blend` project to a client, teammate, or render farm often fails sil
 ### Editions & Storefront
 
 - **Free (`¥0` · Permanent)**: Unlimited read-only audits, hygiene & farm preflight, relink scan/preview, 4 built-in demos unlocked, zero login, no watermark.
-- **Personal (`¥99` · One-time)**: Isolated packaging, orphan purge & farm normalization, relink apply, ZIP verify, version diff, batch queue, A4 PDF, 1 device, free v1.x updates. -> [Get Personal on Afdian](https://afdian.com/item/c1307d18f49511f1b4c4525400c8052f)
-- **Studio (`¥199` · One-time)**: Everything in Personal + 3 devices + custom team letterhead on A4 sign-off PDF, free v1.x updates.
+- **Personal (`¥99` · One-time)**: Isolated packaging, orphan purge & farm normalization, relink apply, ZIP verify, version diff, batch queue, A4 PDF, 1 device, free v1.x updates. -> [Get on Afdian](https://afdian.com/item/c1307d18f49511f1b4c4525400c8052f)
+- **Studio (`¥199` · One-time)**: Everything in Personal + 3 devices + custom team letterhead on A4 sign-off PDF, free v1.x updates. -> [Get on Afdian](https://afdian.com/item/c1307d18f49511f1b4c4525400c8052f)
 - **Official Afdian Page**: https://afdian.com/a/dglpro (buyout licenses & creator support)
 
 ### Repository Contents & Dual-Layer License

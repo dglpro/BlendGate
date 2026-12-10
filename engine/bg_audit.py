@@ -38,6 +38,8 @@ DATA_SOCKETS = {"Normal", "Roughness", "Metallic", "Bump", "Displacement", "Spec
 DATA_NODES = {"ShaderNodeNormalMap", "ShaderNodeBump", "ShaderNodeDisplacement"}
 COLOR_SOCKETS = {"Base Color", "Emission Color"}
 SIMULATION_MODIFIERS = {"FLUID", "CLOTH", "SOFT_BODY", "DYNAMIC_PAINT", "PARTICLE_SYSTEM"}
+FLUID_CACHE_DIRS = {"config", "data", "mesh", "noise", "particles", "guiding"}
+FLUID_CACHE_SUFFIXES = {".uni", ".vdb", ".gz", ".raw", ".bphys", ".abc"}
 
 FIXES = {
     "LIBRARY_MISSING": "补齐引用的 .blend 文件，恢复集合或数据块链接。",
@@ -225,10 +227,41 @@ def color_space_uses(owner, by_image, data_images):
                     by_image.setdefault((identity, *row.values()), row)
 
 
-def cache_has_files(raw, owner, *, point_cache=False):
+def fluid_cache_baked(cache):
+    return any(getattr(cache, attr, False) for attr in (
+        "has_cache_baked_any", "has_cache_baked_data", "has_cache_baked_mesh",
+        "has_cache_baked_noise", "has_cache_baked_particles", "has_cache_baked_guide",
+    ))
+
+
+def fluid_cache_files(directory):
+    """Collect only genuine Mantaflow fluid cache files, never unrelated OS temp files."""
+    directory = Path(directory)
+    if not directory.is_dir():
+        return []
+    matched = []
+    for path in walk_files(directory):
+        try:
+            parts = path.relative_to(directory).parts
+        except ValueError:
+            continue
+        if not parts:
+            continue
+        suffix = path.suffix.casefold()
+        if len(parts) >= 2 and parts[0].casefold() in FLUID_CACHE_DIRS:
+            if suffix in FLUID_CACHE_SUFFIXES or (parts[0].casefold() == "config" and suffix == ".txt"):
+                matched.append(path)
+        elif len(parts) == 1 and suffix in FLUID_CACHE_SUFFIXES:
+            matched.append(path)
+    return matched
+
+
+def cache_has_files(raw, owner, *, point_cache=False, fluid=False):
     if not raw:
         return False
     directory = resolve_path(raw, owner, real=False)
+    if fluid:
+        return bool(fluid_cache_files(directory))
     return any((not point_cache or file.suffix.casefold() == ".bphys") and file.is_file()
                for file in walk_files(directory))
 
@@ -252,7 +285,7 @@ def unbaked_simulations(entry):
             continue
         owner = library_path(obj.library, entry)
         if kind == "fluid":
-            unbaked = not cache.has_cache_baked_data or not cache_has_files(cache.cache_directory, owner)
+            unbaked = not fluid_cache_baked(cache) or not cache_has_files(cache.cache_directory, owner, fluid=True)
         else:
             unbaked = not cache.is_baked or (cache.use_external and not cache_has_files(cache.filepath, owner, point_cache=True))
         if unbaked:
@@ -300,7 +333,7 @@ def farm_safety(references=(), outputs=None, package_root=None):
     for ref in references:
         raw = ref["raw"]
         owner = Path(ref["owner"])
-        if ref["packed"]:
+        if ref["packed"] or ref.get("bundled_system_asset"):
             continue
         inspect(raw, asset=ref["name"], owner=owner if raw.startswith("//") else None)
         if windows_farm_path(raw):
@@ -559,9 +592,16 @@ def inspect_caches(entry):
         if item.library:
             continue
         implicit = False
+        file_walker = None
         if cache_type == "fluid":
             raw = cache.cache_directory
-            may_write = cache.cache_type == "REPLAY"
+            baked = fluid_cache_baked(cache)
+            file_walker = fluid_cache_files
+            target_dir = resolve_path(raw, entry, real=False)
+            may_write = cache.cache_type == "REPLAY" and inside(target_dir, entry.parent)
+            if not baked and not fluid_cache_files(target_dir) and not may_write:
+                # Unbaked fluid domains commonly default to /tmp/ or C:\tmp\; do not sweep OS temp files.
+                continue
         else:
             external = cache.use_external
             if not external and not cache.use_disk_cache:
@@ -571,19 +611,36 @@ def inspect_caches(entry):
             may_write = implicit and not cache.is_baked
         name = f"{item.name} / {component}"
         locator = ["point", item.name, cache_type, component, index]
-        ref = directory_reference("POINT_CACHE", name, entry, raw, locator)
+        ref = directory_reference("POINT_CACHE", name, entry, raw, locator, file_walker=file_walker)
         ref.update(objects=[item.name] if isinstance(item, bpy.types.Object) else [],
                    cache_may_write=may_write, implicit_cache=implicit, cache_type=cache_type)
         yield ref, cache, "cache_directory" if cache_type == "fluid" else "filepath"
 
 
-def directory_reference(kind, name, owner, raw, locator):
+def ignored_cache_paths(owner):
+    """Paths emitted by blend_paths() for in-memory or unbaked caches with no on-disk payload."""
+    ignored = set()
+    for item, cache_type, _, _, cache in point_caches():
+        if item.library:
+            continue
+        if cache_type == "fluid":
+            if cache.cache_directory and not fluid_cache_baked(cache):
+                directory = resolve_path(cache.cache_directory, owner, real=False)
+                if not fluid_cache_files(directory):
+                    ignored.add(cache.cache_directory)
+        elif not cache.use_external and not cache.use_disk_cache:
+            implicit = f"//blendcache_{owner.stem}"
+            ignored.update((implicit, implicit + "/", implicit + "\\"))
+    return ignored
+
+
+def directory_reference(kind, name, owner, raw, locator, *, file_walker=None):
     ref = ref_record(kind, name, owner, raw or "//")
     directory = Path(ref["lexical"])
     ref.update(locator=locator, directory=True)
     if not raw:
         return ref
-    for path in walk_files(directory):
+    for path in (file_walker(directory) if file_walker else walk_files(directory)):
         row = {"path": str(path), "relative": path.relative_to(directory).as_posix()}
         file_info(row)
         if row["exists"]:
@@ -907,24 +964,38 @@ def find_object_users():
 
 
 def bundled_library(lib, path, ids):
-    """Recognize Blender's own shipped node libraries using the original install path."""
+    """Recognize Blender's own shipped Essentials asset libraries (nodes and brushes)."""
     parts = PureWindowsPath(lib.filepath.removeprefix("//")).parts
-    if len(parts) < 4 or tuple(x.casefold() for x in parts[-4:-1]) != ("datafiles", "assets", "nodes"):
-        return None
+    if len(parts) < 4:
+        return None, None
+    head = tuple(x.casefold() for x in parts[-4:-1])
+    if head not in {("datafiles", "assets", "nodes"), ("datafiles", "assets", "brushes")}:
+        return None, None
+    category = head[2]
     version = f"{bpy.app.version[0]}.{bpy.app.version[1]}"
-    if len(parts) < 5 or parts[-5] != version:
-        return None
-    directory = bpy.utils.system_resource("DATAFILES", path="assets/nodes")
+    if category == "nodes" and (len(parts) < 5 or parts[-5] != version):
+        return None, None
+    directory = bpy.utils.system_resource("DATAFILES", path=f"assets/{category}")
     candidate = Path(directory) / path.name if directory else None
     if candidate is None or not candidate.is_file():
-        return None
+        return None, None
     ids = list(ids)
-    if any(not isinstance(item, bpy.types.NodeTree) for item in ids):
-        return None
-    with bpy.data.libraries.load(str(candidate), link=False) as (available, _):
-        if not {item.name for item in ids} <= set(available.node_groups):
-            return None
-    return candidate.resolve()
+    if category == "nodes":
+        if any(not isinstance(item, bpy.types.NodeTree) for item in ids):
+            return None, None
+        with bpy.data.libraries.load(str(candidate), link=False) as (available, _):
+            if not {item.name for item in ids} <= set(available.node_groups):
+                return None, None
+    else:
+        brush_types = (bpy.types.Brush, bpy.types.Texture, bpy.types.Image, bpy.types.Palette,
+                       bpy.types.NodeTree, bpy.types.Material)
+        if any(not isinstance(item, brush_types) for item in ids):
+            return None, None
+        with bpy.data.libraries.load(str(candidate), link=False) as (available, _):
+            wanted_brushes = {item.name for item in ids if isinstance(item, bpy.types.Brush)}
+            if not wanted_brushes <= set(available.brushes):
+                return None, None
+    return candidate.resolve(), category
 
 
 def version_issue(error, path):
@@ -1013,11 +1084,19 @@ def audit(entry, package_root=None, replacements=None, *, hash_cache=None):
             if kind == "LIBRARY" and not ref["packed"] and ref["files"]:
                 row = ref["files"][0]
                 candidate = replacements.get((ref["ref_id"], row["path"]))
-                if not candidate and not package_root and not row["exists"]:
-                    bundled = bundled_library(item, Path(ref["lexical"]), libraries[item])
-                    if bundled:
+                if not candidate:
+                    bundled, bundled_cat = bundled_library(item, Path(ref["lexical"]), libraries[item])
+                    if bundled and (
+                        bundled_cat == "brushes"
+                        or (not package_root and not row["exists"])
+                        or (package_root and not inside(Path(ref["resolved"]), package_root))
+                    ):
                         ref["bundled_replacement"] = str(bundled)
+                        if bundled_cat == "brushes":
+                            ref["bundled_system_asset"] = True
                         candidate = bundled
+                if ref.get("bundled_system_asset"):
+                    continue
                 dependency = Path(candidate or ref["resolved"])
                 if (candidate or row["exists"]) and (package_root is None or inside(dependency, package_root)):
                     pending.append(dependency)
@@ -1033,6 +1112,7 @@ def audit(entry, package_root=None, replacements=None, *, hash_cache=None):
                 file_info(row)
                 ref["files"] = [row]
             records[(key, ref["kind"], ref["ref_id"])] = ref
+        known_raw.update(ignored_cache_paths(owner))
         weak_paths = {item.library_weak_reference.filepath for item in bpy.data.user_map()
                       if getattr(item, "library_weak_reference", None)}
         known_paths = {str(resolve_path(raw, owner, real=False)).casefold() for raw in known_raw if raw}
@@ -1119,8 +1199,10 @@ def check_references(refs, root, verify):
         if ref["packed"]:
             continue
         if ref.get("bundled_replacement"):
-            yield issue("BUNDLED_LIBRARY", "INFO", ref,
-                        detail="原路径指向 Blender 自带节点库，已在同版本便携安装中核对所需数据块。")
+            detail = ("原路径指向 Blender 自带基础画笔库，已在当前 Blender 安装中核对，无需随工程打包。"
+                      if ref.get("bundled_system_asset") else
+                      "原路径指向 Blender 自带节点库，已在同版本便携安装中核对所需数据块。")
+            yield issue("BUNDLED_LIBRARY", "INFO", ref, detail=detail)
             continue
         raw = ref["raw"]
         target = Path(ref["resolved"])

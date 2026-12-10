@@ -317,7 +317,7 @@ def build(audit, target, ascii_only=False, replacements=None, *, purge_orphans=F
                 usd_children[path_key(ref["usd_document"])].append(ref)
 
         for ref in audit["references"]:
-            if ref["packed"] or ref["kind"] == "USD_ASSET":
+            if ref["packed"] or ref["kind"] == "USD_ASSET" or ref.get("bundled_system_asset"):
                 continue
             original = Path(ref["lexical"])
             owner = path_key(ref["owner"])

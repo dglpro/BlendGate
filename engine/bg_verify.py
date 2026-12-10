@@ -291,6 +291,60 @@ def compare_repaired_frames(source, acceptance, out, options):
         row.update(baseline=str(before), comparison="before_relink")
 
 
+def available_memory_bytes():
+    if os.name == "nt":
+        try:
+            import ctypes
+
+            class MEMORYSTATUSEX(ctypes.Structure):
+                _fields_ = [
+                    ("dwLength", ctypes.c_ulong),
+                    ("dwMemoryLoad", ctypes.c_ulong),
+                    ("ullTotalPhys", ctypes.c_ulonglong),
+                    ("ullAvailPhys", ctypes.c_ulonglong),
+                    ("ullTotalPageFile", ctypes.c_ulonglong),
+                    ("ullAvailPageFile", ctypes.c_ulonglong),
+                    ("ullTotalVirtual", ctypes.c_ulonglong),
+                    ("ullAvailVirtual", ctypes.c_ulonglong),
+                    ("ullAvailExtendedVirtual", ctypes.c_ulonglong),
+                ]
+
+            stat = MEMORYSTATUSEX(dwLength=ctypes.sizeof(MEMORYSTATUSEX))
+            if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(stat)):
+                return int(stat.ullAvailPhys)
+        except Exception:
+            return None
+    try:
+        pages = os.sysconf("SC_AVPHYS_PAGES")
+        page_size = os.sysconf("SC_PAGE_SIZE")
+        if pages > 0 and page_size > 0:
+            return int(pages * page_size)
+    except (AttributeError, OSError, ValueError):
+        return None
+    return None
+
+
+def should_render_sequential(source_audit, delivery):
+    """Avoid spawning two concurrent Cycles workers when scene weight or free RAM risks OOM."""
+    source_size = (source_audit or {}).get("size") or {}
+    delivery_size = (delivery or {}).get("size") or {}
+    blend_bytes = max(
+        int(source_size.get("blend_disk_bytes", 0)),
+        int(delivery_size.get("blend_disk_bytes", 0)),
+        int((source_audit or {}).get("entry_bytes", 0)),
+        int((delivery or {}).get("entry_bytes", 0)),
+    )
+    packed_bytes = max(int(source_size.get("packed_bytes", 0)), int(delivery_size.get("packed_bytes", 0)))
+    vertices = max(
+        int(((source_audit or {}).get("geometry") or {}).get("total_vertices", 0)),
+        int(((delivery or {}).get("geometry") or {}).get("total_vertices", 0)),
+    )
+    if blend_bytes >= 64 * 1024 * 1024 or packed_bytes >= 64 * 1024 * 1024 or vertices >= 400_000:
+        return True
+    avail = available_memory_bytes()
+    return avail is not None and avail < 6 * 1024 * 1024 * 1024
+
+
 def verify(entry, root, out, options, source_audit=None, baseline_frames=None, initial_issues=(), zip_integrity=None,
            *, preverified_manifest=None, known_hashes=None):
     event("verify", "正在核对交付路径与工程完整性", path=str(entry))
@@ -309,9 +363,10 @@ def verify(entry, root, out, options, source_audit=None, baseline_frames=None, i
                 "render_options": options, "issues": issues, "manifest": manifest, "renders": {},
                 "selected_frames": [], "unselected_missing_frames": [], "visual_skipped": True,
                 "visual_skip_reason": "工程版本门禁未通过。", **metadata}
-    bundled = any(ref.get("bundled_replacement") for ref in
-                  (source_audit or {}).get("references", []))
-    issues.extend(compare_geometry(source_geometry, delivery["geometry"], check_library_count=not bundled))
+    bundled_refs = [ref for ref in (source_audit or {}).get("references", []) if ref.get("bundled_replacement")]
+    bundled_missing = any(not ref.get("bundled_system_asset") for ref in bundled_refs)
+    has_bundled = bool(bundled_refs) or any(ref.get("bundled_system_asset") for ref in delivery.get("references", []))
+    issues.extend(compare_geometry(source_geometry, delivery["geometry"], check_library_count=not has_bundled))
     frames, unsampled = select_frames(delivery["geometry"], issues, options["max_frames"],
                                       delivery["scene_meta"]["frame_step"])
     renders = {}
@@ -327,20 +382,47 @@ def verify(entry, root, out, options, source_audit=None, baseline_frames=None, i
                                 detail="抽帧可能写入此模拟缓存目录。",
                                 suggestion="先烘焙模拟为只读缓存，再重新验收。"))
     if not skip_reason:
-        if source_audit and source_audit.get("entry") and not bundled:
-            worker = {"executable": bpy.app.binary_path, "threads": max(2, (os.cpu_count() or 4) // 2),
-                      "defer_analysis": True}
-            with ThreadPoolExecutor(max_workers=2) as pool:
-                baseline = pool.submit(render, Path(source_audit["entry"]), out / "baseline", frames, options,
-                                       source_audit["references"], "baseline", **worker)
-                delivery_render = pool.submit(render, entry, out / "renders", frames, options,
-                                              delivery["references"], "delivery", **worker)
-                renders.update(baseline=baseline.result(), delivery=delivery_render.result())
+        if source_audit and source_audit.get("entry") and not bundled_missing:
+            heavy = should_render_sequential(source_audit, delivery)
+            if heavy:
+                # Release the parent Blender's loaded scene memory before spawning heavy Cycles children.
+                bpy.ops.wm.read_factory_settings(use_empty=True)
+                renders["baseline"] = render(Path(source_audit["entry"]), out / "baseline", frames, options,
+                                             source_audit["references"], "baseline",
+                                             executable=bpy.app.binary_path, defer_analysis=True)
+                renders["delivery"] = render(entry, out / "renders", frames, options,
+                                             delivery["references"], "delivery",
+                                             executable=bpy.app.binary_path, defer_analysis=True)
+            else:
+                worker = {"executable": bpy.app.binary_path, "threads": max(2, (os.cpu_count() or 4) // 2),
+                          "defer_analysis": True}
+                with ThreadPoolExecutor(max_workers=2) as pool:
+                    baseline = pool.submit(render, Path(source_audit["entry"]), out / "baseline", frames, options,
+                                           source_audit["references"], "baseline", **worker)
+                    delivery_render = pool.submit(render, entry, out / "renders", frames, options,
+                                                  delivery["references"], "delivery", **worker)
+                    renders.update(baseline=baseline.result(), delivery=delivery_render.result())
+                # Retry sequentially if parallel execution hit transient memory pressure / crash.
+                if (renders["baseline"]["exit_code"] and not renders["baseline"].get("failure")) or (
+                    renders["delivery"]["exit_code"] and not renders["delivery"].get("failure")
+                ):
+                    bpy.ops.wm.read_factory_settings(use_empty=True)
+                    for role, target_entry, target_dir, target_refs in (
+                        ("baseline", Path(source_audit["entry"]), out / "baseline_retry", source_audit["references"]),
+                        ("delivery", entry, out / "renders_retry", delivery["references"]),
+                    ):
+                        if renders[role]["exit_code"] and not renders[role].get("failure"):
+                            renders[role] = render(target_entry, target_dir, frames, options, target_refs, role,
+                                                   executable=bpy.app.binary_path, defer_analysis=True)
             analyze_render_pair(renders["baseline"], renders["delivery"])
-            if renders["baseline"]["exit_code"] or renders["baseline"].get("failure"):
+            baseline_failure = renders["baseline"].get("failure")
+            delivery_failure = renders["delivery"].get("failure")
+            if renders["baseline"]["exit_code"] or (baseline_failure and baseline_failure != delivery_failure):
                 issues.append(issue("VISUAL_VERIFY", "FAIL", detail="源工程的基线渲染失败。",
                                     suggestion="查看基线渲染日志并修复报错后重试。"))
         else:
+            if should_render_sequential(source_audit, delivery):
+                bpy.ops.wm.read_factory_settings(use_empty=True)
             renders["delivery"] = render(entry, out / "renders", frames, options, delivery["references"],
                                          "delivery", baseline_frames)
         metrics = renders["delivery"]

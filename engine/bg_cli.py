@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import stat
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
@@ -15,7 +16,8 @@ sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from bg_common import (MANIFEST, BlendVersionIncompatible, arguments, blend_header, check_blend_version, event,
-                       inside, load_json, package_options, runtime_directory, status_of, utc_now, walk_files, write_json)
+                       file_signature, inside, load_json, package_options, runtime_directory, status_of,
+                       unc_path, utc_now, walk_files, write_json)
 
 
 def positive(value):
@@ -250,10 +252,18 @@ def audit_without_render(inventory, root, issues, reason, manifest=None):
 def zip_fault(integrity, archive):
     from bg_audit import issue
 
-    if integrity and integrity["integrity_status"] == "TAMPERED":
+    if not integrity:
+        return None
+    if integrity["integrity_status"] == "TAMPERED":
         return issue("ZIP_TAMPERED", "FAIL", {"name": archive.name, "resolved": str(archive)},
                      detail="交付 ZIP 与指纹清单不一致，已阻断验收。",
                      suggestion="请重新取得原始交付 ZIP 并复核文件指纹。")
+    if not integrity["entry_blend"]:
+        count = len(integrity.get("top_level_candidates", ()))
+        return issue("ENTRY_MISSING", "FAIL", {"name": archive.name, "resolved": str(archive)},
+                     detail=(f"第三方压缩包顶层包含 {count} 个 .blend 工程，无法自动确定唯一入口。"
+                             if count > 1 else "压缩包中未找到可用的 Blender 入口工程。"),
+                     suggestion="请先解压压缩包，并明确选择需要验收的 .blend 工程文件。")
     return None
 
 
@@ -292,9 +302,9 @@ def cached_relink_audit(args, entry):
         return None
     try:
         inventory = load_inventory(args.audit)
-    except FileNotFoundError:
+    except (OSError, ValueError, TypeError, AttributeError):
         return None
-    if (inventory.get("entry") and str(Path(inventory["entry"]).resolve()) != str(entry)
+    if (not inventory.get("entry") or Path(inventory["entry"]).resolve() != entry
             or any(row["code"] == "VERSION_INCOMPATIBLE" for row in inventory["issues"])):
         return None
     bpy = loaded_blender()
@@ -325,6 +335,29 @@ def cached_relink_audit(args, entry):
             # A newer Blender's audit cannot establish that this installation opens
             # a newer file or all of its linked libraries.
             return None
+    try:
+        if list(file_signature(entry.stat())) != inventory.get("entry_signature"):
+            return None
+        for ref in inventory["references"]:
+            if ref.get("packed") or ref.get("bundled_system_asset"):
+                continue
+            # Directory and sequence membership can change without touching any recorded file.
+            if ref.get("directory") or ref.get("sequence") or ref.get("bundled_replacement"):
+                return None
+            for row in ref["files"]:
+                path = Path(row["path"])
+                real = path if unc_path(str(path)) else path.resolve()
+                if str(real) != row.get("real_path"):
+                    return None
+                try:
+                    info = real.stat()
+                except (FileNotFoundError, NotADirectoryError):
+                    info = None
+                exists = info is not None and stat.S_ISREG(info.st_mode)
+                if exists != row["exists"] or exists and list(file_signature(info)) != row.get("file_signature"):
+                    return None
+    except (OSError, RuntimeError, ValueError, TypeError, KeyError):
+        return None
     return inventory
 
 
@@ -485,7 +518,8 @@ def run(args):
                          if path.suffix.casefold() == ".blend" or path.is_dir()])
         report = run_diff(*paths, out, packaged_input, render_options(args) if args.render_frames else None,
                           args.lang, (args.left_label, args.right_label))
-        result.update(status="PASS", diff_report=str(out / "diff_report.json"),
+        input_issues = report.get("input_issues", [])
+        result.update(status=status_of(input_issues), issues=input_issues, diff_report=str(out / "diff_report.json"),
                       report=str(out / "diff_report.html"), report_language=args.lang, summary=report["summary"])
         return complete(out, result, "版本交付对比已完成")
 
@@ -575,6 +609,9 @@ def run(args):
             acceptance = verify(delivery, root, out, options, source, baseline_frames, initial, integrity,
                                 **({"preverified_manifest": package["manifest"], "known_hashes": package["file_digests"]}
                                    if package else {}))
+            integrity = acceptance.pop("zip_integrity", None)
+            if integrity is not None:
+                result["zip_integrity"] = integrity
             inventory = acceptance["delivery_audit"]
             result.update(acceptance=acceptance, issues=acceptance["issues"],
                           status=status_of(acceptance["issues"]), render_options=options)

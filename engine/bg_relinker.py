@@ -97,6 +97,13 @@ def numbering(stem, tiled):
     return stem, None
 
 
+CACHE_FILE_EXTENSIONS = {".abc", ".usd", ".usdc", ".usda", ".usdz", ".vdb", ".bphys", ".mdd", ".pc2", ".obj", ".ply"}
+
+
+def directory_candidate(row, target):
+    return row.get("target_is_directory", row["code"] == "MISSING_CACHE" and target.suffix.casefold() not in CACHE_FILE_EXTENSIONS)
+
+
 def search_one(row, index):
     target = Path(row.get("path") or row.get("raw") or "")
     tiled = row.get("tile") is not None
@@ -104,8 +111,8 @@ def search_one(row, index):
     target_base, wanted = numbering(target.stem, tiled)
     wanted = row["tile"] if tiled else row.get("number") if row.get("number") is not None else wanted
     normalized = normalized_stem(target.name)
-    suffix = target.suffix.casefold()
-    is_directory = row["code"] == "MISSING_CACHE" and not suffix
+    is_directory = directory_candidate(row, target)
+    suffix = "" if is_directory else target.suffix.casefold()
     candidates = {}
     for collection in (index["name"][target.name], index["casefold"][target.name.casefold()],
                        index["stem"][normalized], index["extension"][suffix] if numbered else ()):
@@ -152,12 +159,16 @@ def search_one(row, index):
 
 def missing_items(audit):
     items = {}
+    references = {ref.get("ref_id"): ref for ref in audit.get("references", []) if ref.get("ref_id")}
     for row in audit.get("issues", []):
         if row.get("code") not in MISSING_CODES:
             continue
         path = row.get("path") or row.get("raw")
         if not path:
             continue
+        ref = references.get(row.get("ref_id"))
+        if ref and row["code"] == "MISSING_CACHE":
+            row = {**row, "target_is_directory": bool(ref.get("directory")) and path in (ref.get("resolved"), ref.get("lexical"))}
         identity = (row.get("ref_id") or (row.get("owner"), row.get("kind"), row.get("name")), path)
         key = hashlib.sha256(repr(identity).encode("utf-8")).hexdigest()[:20]
         items.setdefault(key, {"id": key, "code": row["code"], "original_missing_path": path,
@@ -236,8 +247,12 @@ def read_selections(path, blend, audit):
             raise ValueError(f"选中的资源无法读取或为空文件：{candidate}")
         missing_path = live["original_missing_path"]
         suffix = Path(missing_path).suffix.casefold()
-        if suffix and (not candidate.is_file() or candidate.suffix.casefold() != suffix
-                       and not {suffix, candidate.suffix.casefold()} <= IMAGE_EXTENSIONS):
+        expects_directory = directory_candidate(live["issue"], Path(missing_path))
+        if expects_directory:
+            if not candidate.is_dir():
+                raise ValueError(f"选中的缓存目标必须是目录：{candidate.name}")
+        elif not candidate.is_file() or (suffix and candidate.suffix.casefold() != suffix
+                                         and not {suffix, candidate.suffix.casefold()} <= IMAGE_EXTENSIONS):
             raise ValueError(f"选中的资源格式与缺失引用不匹配：{candidate.name}")
         tiled = live["tile"] is not None
         number = live["tile"] if tiled else live["number"]

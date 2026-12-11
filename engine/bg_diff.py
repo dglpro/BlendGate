@@ -3,7 +3,9 @@
 from collections import defaultdict
 from hashlib import sha256
 import json
+from math import gcd, lcm
 from pathlib import Path
+from zipfile import BadZipFile
 
 from bg_common import generate_diff_heatmap, inside, load_json, sha256 as file_hash, status_of, utc_now, write_json
 
@@ -40,7 +42,6 @@ def owner_labels(audit):
 def dependency_rows(audit):
     owners = owner_labels(audit)
     records = defaultdict(list)
-    hashed = {}
     for ref in audit.get("references", []):
         owner = owners.get(ref.get("owner"), (Path(ref.get("owner") or "").name,))
         kind = ref.get("kind") or "OTHER"
@@ -51,11 +52,6 @@ def dependency_rows(audit):
             path = row.get("path") or row.get("real_path") or row.get("raw") or ref.get("raw")
             exists = packed or row.get("exists", False)
             fingerprint = row.get("sha256")
-            # Older reports did not record hashes. Use current content only when the file is still present.
-            if not packed and exists and not fingerprint and path and Path(path).is_file():
-                if path not in hashed:
-                    hashed[path] = file_hash(path)
-                fingerprint = hashed[path]
             unit = row.get("tile")
             if unit is None:
                 unit = row.get("number")
@@ -181,42 +177,108 @@ def compare(left, right, left_label, right_label):
     }
 
 
-def load_side(path, out, unpack, options):
+def audit_side(path, out, unpack):
     history = history_file(path)
     if history:
-        return inventory(load_json(history), history)
-    from bg_audit import audit
+        return {"kind": "history", "inventory": inventory(load_json(history), history)}
+    from bg_audit import audit, issue
     from bg_cli import zip_fault
 
-    root, entry, integrity = unpack(path, None, out)
-    fault = zip_fault(integrity, path)
+    integrity = None
+    try:
+        root, entry, integrity = unpack(path, None, out)
+        fault = zip_fault(integrity, path)
+    except (BadZipFile, ValueError) as error:
+        if not path.is_file() or path.suffix.casefold() != ".zip":
+            raise
+        fault = issue("ZIP_UNSAFE", "FAIL", {"name": path.name, "resolved": str(path)},
+                      detail="压缩包无法安全解压。", diagnostic=str(error))
     if fault:
-        return inventory({"audit": {"entry": str(path), "references": [], "issues": [fault]},
-                          "zip_integrity": integrity})
+        return {"kind": "fault", "inventory": inventory({"audit": {"entry": str(path), "references": [], "issues": [fault]},
+                                                         "zip_integrity": integrity})}
     if entry is None:
         raise ValueError(f"交付包内无入口工程：{path.name}")
     enforce = path.is_dir() or integrity is not None
     if enforce and inside(out, root):
         raise ValueError("对比产物必须写入交付目录之外。")
     record = audit(entry, package_root=root if enforce else None)
+    return {"kind": "live", "entry": entry, "out": out, "record": record, "integrity": integrity}
+
+
+def common_diff_frames(left_stage, right_stage, options):
+    if not options or any(stage["kind"] == "fault" for stage in (left_stage, right_stage)):
+        return []
+    limit = options["max_frames"]
+    left_hist = left_stage["inventory"]["renders"] if left_stage["kind"] == "history" else None
+    right_hist = right_stage["inventory"]["renders"] if right_stage["kind"] == "history" else None
+    if left_hist is not None and right_hist is not None:
+        return sorted(left_hist.keys() & right_hist.keys())[:limit]
+
+    def live_bounds(stage):
+        geom = stage["record"].get("geometry") or {}
+        meta = stage["record"].get("scene_meta") or {}
+        return geom.get("frame_start"), geom.get("frame_end"), max(1, int(meta.get("frame_step") or 1))
+
+    if left_stage["kind"] == "live" and right_stage["kind"] == "live":
+        ls, le, lstep = live_bounds(left_stage)
+        rs, re, rstep = live_bounds(right_stage)
+        if None in (ls, le, rs, re):
+            return []
+        start, end = max(ls, rs), min(le, re)
+        stride = gcd(lstep, rstep)
+        if start > end or (rs - ls) % stride:
+            return []
+        # Solve for the first overlapping frame on both scenes' frame-step grids.
+        offset = (rs - ls) // stride * pow(lstep // stride, -1, rstep // stride)
+        step = lcm(lstep, rstep)
+        first = start + (ls + lstep * offset - start) % step
+        timeline = range(first, end + 1, step)
+        if not timeline:
+            return []
+        last = timeline[-1]
+        mid = timeline[(len(timeline) - 1) // 2]
+        merged_issues = [*left_stage["record"].get("issues", []), *right_stage["record"].get("issues", [])]
+        missing = sorted({f for i in merged_issues if i.get("code") == "MISSING_FRAME"
+                          for f in i.get("frames", []) if f in timeline})
+        if limit == 1:
+            return [min(missing, key=lambda f: abs(f - mid)) if missing else mid]
+        chosen = list(dict.fromkeys([first, last, mid, *missing]))
+        return sorted(chosen[:limit])
+
+    live = left_stage if left_stage["kind"] == "live" else right_stage
+    hist = right_hist if left_stage["kind"] == "live" else left_hist
+    if not hist:
+        return []
+    ls, le, _ = live_bounds(live)
+    if ls is None or le is None:
+        return sorted(hist.keys())[:limit]
+    overlap = sorted(f for f in hist.keys() if ls <= f <= le)
+    return overlap[:limit]
+
+
+def finalize_side(stage, options, shared_frames):
+    if stage["kind"] != "live":
+        return stage["inventory"]
+    record = stage["record"]
     render_record = {}
-    if options and not any(row["code"] in {"PATH_ESCAPE", "USD_READ_FAILED", "VERSION_INCOMPATIBLE"} for row in record["issues"]):
+    if options and shared_frames and not any(
+            row["code"] in {"PATH_ESCAPE", "USD_READ_FAILED", "VERSION_INCOMPATIBLE"} for row in record["issues"]):
         from bg_audit import issue
-        from bg_verify import render, select_frames
+        from bg_verify import render
 
         if not any(ref.get("cache_may_write") for ref in record["references"]):
-            frames, _ = select_frames(record["geometry"], record["issues"], options["max_frames"],
-                                      record["scene_meta"]["frame_step"])
-            render_record = render(entry, out / "renders", frames, options, record["references"], "version")
-            if render_record["exit_code"] or len(render_record["frames"]) != len(frames):
+            render_record = render(stage["entry"], stage["out"] / "renders", shared_frames,
+                                   options, record["references"], "version")
+            if render_record["exit_code"] or len(render_record["frames"]) != len(shared_frames):
                 record["issues"].append(issue("VISUAL_VERIFY", "FAIL", detail="版本抽帧未全部完成。"))
     return inventory({"audit": record, "acceptance": {"delivery_audit": record,
-                      "renders": {"delivery": render_record}}, "zip_integrity": integrity})
+                      "renders": {"delivery": render_record}}, "zip_integrity": stage["integrity"]})
 
 
-def frame_diffs(left, right, out):
+def frame_diffs(left, right, out, frames):
     results = []
-    for frame in sorted(left.keys() & right.keys()):
+    available = left.keys() & right.keys()
+    for frame in (number for number in frames if number in available):
         first, second = left[frame], right[frame]
         path = out / f"diff_heatmap_F{frame:04}.png"
         try:
@@ -278,12 +340,17 @@ def render_diff_html(path, result, lang="zh-CN"):
 
 
 def run_diff(left_path, right_path, out, unpack, options, lang="zh-CN", labels=(None, None)):
-    sides = [load_side(path, out / name, unpack, options) for name, path in
-             (("left", left_path), ("right", right_path))]
+    stages = [audit_side(path, out / name, unpack) for name, path in
+              (("left", left_path), ("right", right_path))]
+    shared_frames = common_diff_frames(stages[0], stages[1], options)
+    sides = [finalize_side(stage, options, shared_frames) for stage in stages]
     left, right = sides
     result = compare(left, right, labels[0] or left_path.name, labels[1] or right_path.name)
+    input_issues = [row for stage in stages if stage["kind"] == "fault" for row in stage["inventory"]["issues"]]
+    if input_issues:
+        result["input_issues"] = input_issues
     if options and left["renders"] and right["renders"]:
-        result["frame_diffs"] = frame_diffs(left["renders"], right["renders"], out)
+        result["frame_diffs"] = frame_diffs(left["renders"], right["renders"], out, shared_frames)
     result["zip_integrity"] = {key: side["zip_integrity"] for key, side in zip(("left", "right"), sides)
                                if side["zip_integrity"]}
     write_json(out / "diff_report.json", result)

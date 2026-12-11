@@ -15,8 +15,8 @@ import numpy as np
 
 from bg_audit import audit, issue, sequence_strips
 from bg_common import (MANIFEST, PROGRESS_PREFIX, blender_command, blender_env, checked_manifest, event,
-                       generate_diff_heatmap, load_json, open_scene, package_options, read_rgb, rgb_difference, runtime_directory,
-                       write_diff_heatmap, write_json)
+                       generate_diff_heatmap, inside, load_json, open_scene, package_options, path_key, read_rgb,
+                       rgb_difference, runtime_directory, write_diff_heatmap, write_json)
 
 WARNING = re.compile(r"Cannot read|not found|Unable to open|\bMissing\b|Error loading|failed to (?:open|load)", re.I)
 
@@ -102,7 +102,8 @@ def analyze_frame(row, rgb, baseline=None, reference=None, *, external_baseline=
         reference = np.clip(reference, 0.0, 1.0)
         delta, strength = rgb_difference(reference, rgb)
     diff = write_diff_heatmap(reference, delta, strength, heatmap)
-    return {**row, "baseline": str(baseline) if baseline else None, "heatmap_path": str(heatmap), **diff, **metrics}
+    return {**row, "baseline": str(baseline) if baseline else None, "heatmap_path": str(heatmap),
+            "matches_baseline": baseline is not None and not np.any(strength), **diff, **metrics}
 
 
 def render_worker(request):
@@ -348,21 +349,47 @@ def should_render_sequential(source_audit, delivery):
 def verify(entry, root, out, options, source_audit=None, baseline_frames=None, initial_issues=(), zip_integrity=None,
            *, preverified_manifest=None, known_hashes=None):
     event("verify", "正在核对交付路径与工程完整性", path=str(entry))
-    zip_integrity = zip_integrity or {}
+    integrity = dict(zip_integrity) if zip_integrity is not None else None
+    zip_fields = {"zip_integrity": integrity} if integrity is not None else {}
     verified_hashes = {}
     manifest, manifest_issues = manifest_gate(root, check_hashes=True, preverified_manifest=preverified_manifest,
-                                              known_hashes=known_hashes, manifest_sha256=zip_integrity.get("manifest_sha256"),
-                                              allowed_extra=zip_integrity.get("extra_files", ()),
-                                              verified_hashes=verified_hashes)
-    delivery = audit(entry, package_root=root, hash_cache=verified_hashes if manifest else None)
+                                              known_hashes=known_hashes,
+                                              manifest_sha256=(integrity or {}).get("manifest_sha256"),
+                                              allowed_extra=(integrity or {}).get("extra_files", ()),
+                                              verified_hashes=verified_hashes, selected_entry=entry)
+    if manifest_issues and integrity is not None and integrity["integrity_status"] == "VERIFIED":
+        integrity["integrity_status"] = "TAMPERED"
+    manifest_verified_keys = {path_key(p) for p in verified_hashes} if manifest is not None else set()
+    delivery = audit(entry, package_root=root, hash_cache=dict(verified_hashes) if manifest else None)
     metadata = package_options(manifest)
     issues = [*initial_issues, *manifest_issues, *delivery["issues"]]
+    if manifest is not None and manifest_verified_keys:
+        unlisted_used = set()
+        package_root = root.resolve()
+        for ref in delivery.get("references", []):
+            if ref.get("packed") or ref.get("bundled_system_asset"):
+                continue
+            for row in ref.get("files", []):
+                if not row.get("exists"):
+                    continue
+                cpath = Path(row["real_path"])
+                if inside(cpath, package_root) and path_key(cpath) not in manifest_verified_keys:
+                    unlisted_used.add(cpath.resolve().relative_to(package_root).as_posix())
+        if unlisted_used:
+            unlisted_used = sorted(unlisted_used)
+            if integrity is not None:
+                integrity.update(integrity_status="TAMPERED", unlisted_used_files=unlisted_used)
+            issues.append(issue(
+                "ZIP_TAMPERED" if integrity is not None else "MANIFEST_INVALID", "FAIL",
+                {"resolved": str(Path(root) / MANIFEST)},
+                detail=f"交付工程引用了 {len(unlisted_used)} 个未登记在 SHA-256 指纹清单中的文件（如 {unlisted_used[0]}），已阻断验收。",
+                suggestion="请重新打包以生成完整覆盖所有依赖的 SHA-256 指纹清单。"))
     source_geometry = source_audit.get("geometry") if source_audit else None
     if any(row["code"] == "VERSION_INCOMPATIBLE" for row in issues):
         return {"delivery_audit": delivery, "package_root": str(root), "source_geometry": source_geometry,
                 "render_options": options, "issues": issues, "manifest": manifest, "renders": {},
                 "selected_frames": [], "unselected_missing_frames": [], "visual_skipped": True,
-                "visual_skip_reason": "工程版本门禁未通过。", **metadata}
+                "visual_skip_reason": "工程版本门禁未通过。", **metadata, **zip_fields}
     bundled_refs = [ref for ref in (source_audit or {}).get("references", []) if ref.get("bundled_replacement")]
     bundled_missing = any(not ref.get("bundled_system_asset") for ref in bundled_refs)
     has_bundled = bool(bundled_refs) or any(ref.get("bundled_system_asset") for ref in delivery.get("references", []))
@@ -432,21 +459,34 @@ def verify(entry, root, out, options, source_audit=None, baseline_frames=None, i
         elif metrics["exit_code"] or [row["frame"] for row in metrics["frames"]] != frames:
             issues.append(issue("VISUAL_VERIFY", "FAIL", detail=f"交付抽帧未全部完成，退出码 {metrics['exit_code']}。",
                                 suggestion="查看交付渲染日志并修复报错后重试。"))
+        pixel_limit = options.get("pixel_threshold", .5)
+        magenta_limit = options.get("magenta_threshold", .1)
         for row in metrics["frames"]:
+            matches_baseline = row.get("matches_baseline", False)
             findings = []
+            warnings_found = []
             measures = {}
-            if row["magenta_percent"] > options.get("magenta_threshold", .1):
+            if row["magenta_percent"] > magenta_limit:
                 measures["magenta"] = row["magenta_percent"]
-                findings.append(f"洋红像素占 {measures['magenta']:.2f}%")
+                if matches_baseline:
+                    warnings_found.append(f"基线与交付画面均含相同洋红像素（{measures['magenta']:.2f}%），疑似刻意配色")
+                else:
+                    findings.append(f"洋红像素占 {measures['magenta']:.2f}%")
             if row["black_percent"] >= 99.5:
                 measures["black"] = row["black_percent"]
-                findings.append(f"纯黑像素占 {measures['black']:.2f}%")
-            if row.get("changed_percent", 0) > options.get("pixel_threshold", .5):
+                if matches_baseline:
+                    warnings_found.append(f"基线与交付画面均为纯黑帧（{measures['black']:.2f}%），疑似刻意黑场")
+                else:
+                    findings.append(f"纯黑像素占 {measures['black']:.2f}%")
+            if row.get("changed_percent", 0) > pixel_limit:
                 measures["changed"] = row["changed_percent"]
                 findings.append(f"与基线有差异的像素占 {measures['changed']:.2f}%")
             if findings:
                 issues.append(issue("VISUAL_VERIFY", "FAIL", detail="，".join(findings) + "。", frames=[row["frame"]],
                                     metrics=measures, suggestion="检查此帧的渲染画面、材质与引用文件。"))
+            elif warnings_found:
+                issues.append(issue("VISUAL_VERIFY", "WARN", detail="，".join(warnings_found) + "。", frames=[row["frame"]],
+                                    metrics=measures, suggestion="请人工确认该帧的洋红或纯黑画面属于原工程预期效果。"))
         for warning in metrics["warnings"]:
             detail = "Blender 渲染时无法读取部分引用资源。"
             if warning["references"]:
@@ -457,4 +497,4 @@ def verify(entry, root, out, options, source_audit=None, baseline_frames=None, i
                                 suggestion="打开定位日志，核对受影响的文件与材质。"))
     return {"package_root": str(root), "delivery_audit": delivery, "source_geometry": source_geometry,
             "manifest": manifest, "issues": issues, "selected_frames": frames, "unselected_missing_frames": unsampled,
-            "renders": renders, "visual_skipped": bool(skip_reason), "visual_skip_reason": skip_reason, **metadata}
+            "renders": renders, "visual_skipped": bool(skip_reason), "visual_skip_reason": skip_reason, **metadata, **zip_fields}

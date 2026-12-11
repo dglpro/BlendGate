@@ -1,4 +1,4 @@
-# BlendGate v1.1
+# BlendGate v1.1.2
 
 <p>
   <strong><a href="#简体中文">简体中文</a></strong> ·
@@ -10,7 +10,7 @@
   <a href="https://github.com/dglpro/BlendGate/issues">问题反馈 / Issues</a>
 </p>
 
-![BlendGate Workbench](https://blendgate.pages.dev/assets/screens/04_relink_verified_heatmap.png)
+![BlendGate Workbench](./docs/screens/04_relink_verified_heatmap.png)
 
 ---
 
@@ -22,7 +22,7 @@
 
 给甲方、同事或云渲染农场发送 `.blend` 工程时，最容易在对方电脑上暴露静默故障：贴图变粉红、UDIM 序列断链、路径写死在本地盘、中文/空格路径炸农场、漏打外部库或 VDB 缓存。
 
-**BlendGate v1.1** 在发送前把交付问题拦截在本机：
+**BlendGate v1.1.2** 在发送前把交付问题拦截在本机：
 
 | 核心能力 | 说明 |
 | :--- | :--- |
@@ -38,19 +38,19 @@
 
 | 只读体检与农场预检 | 浅色工作台主题 | A4 签收函报告 |
 | :---: | :---: | :---: |
-| ![只读体检](https://blendgate.pages.dev/assets/screens/02_audit_working_state.png) | ![浅色主题](https://blendgate.pages.dev/assets/screens/10_light_mode_workbench.png) | ![签收报告](https://blendgate.pages.dev/assets/screens/09_a4_signoff_report.png) |
+| ![只读体检](./docs/screens/02_audit_working_state.png) | ![浅色主题](./docs/screens/10_light_mode_workbench.png) | ![签收报告](./docs/screens/09_a4_signoff_report.png) |
 
 ### 下载与校验
 
 - **官方网站**：https://blendgate.pages.dev
 - **最新版下载（Windows x64 便携版 & macOS Apple Silicon / Intel）**：[GitHub Releases Latest](https://github.com/dglpro/BlendGate/releases/latest)
-- **v1.1.0 SHA-256 校验值**：
+- **v1.1.2 SHA-256 校验值**：
   ```text
-  bf5a8d60d4808a97409d0547833b1e8608c47450a685fe2edd6e48a04047b9fb  BlendGate-v1.1-win-x64.zip
-  4a8067b9e8cd487f3570d87389551d04b715b4ca54a5ac07f35d2492a5b1bd0e  BlendGate-v1.1.0-macos-arm64.dmg
-  6187ac592fe24113f9d3b4383c086106250b773000ce52698783d8d628b3902b  BlendGate-v1.1.0-macos-arm64.zip
-  3ba9940712eec751982be21a251d60f76a24028d5d15d336121922af18589a35  BlendGate-v1.1.0-macos-x64.dmg
-  56f1a8dc171a21b92251996a26766a1328d25510ae9c4e3f6c4f1a517b7722da  BlendGate-v1.1.0-macos-x64.zip
+  257c85e22ec5d9d39d1084985558e3191409b621818ae9c770fcfbd0f2578cdb  BlendGate-v1.1.2-win-x64.zip
+  424708d0841f788fb74f89fa932a9b3266414afc9a8b48c347ac53d90eeb1aa1  BlendGate-v1.1.2-macos-arm64.zip
+  d52dff56a5b8503754a19c5d91c4167493c44903084d80205e2cd962db80095d  BlendGate-v1.1.2-macos-arm64.dmg
+  086db59201288c4e4bc7c20598e8a0bb995df1b3dd986203218d579eea6ffdf8  BlendGate-v1.1.2-macos-x64.zip
+  3d6bbad6c48b607b56d794ef22d46d48c0870c9006b05758a64499ff7ed7f4f8  BlendGate-v1.1.2-macos-x64.dmg
   ```
 - **Windows SmartScreen 提示**：独立发布版未购买商业代码签名证书。核对 SHA-256 一致后，首次启动如遇蓝色提示点击**「更多信息 → 仍要运行」**即可。
 - **macOS 未公证首次打开**：右键点击 **打开**，或在终端运行 `xattr -cr /Applications/BlendGate.app`。
@@ -85,7 +85,7 @@ BlendGate 桌面应用外壳（界面与离线授权组件）为商业软件，�
 
 Sending a `.blend` project to a client, teammate, or render farm often fails silently: pink missing textures, broken UDIM tiles, hardcoded local paths, non-ASCII/space farm failures, or missing linked libraries and VDB caches.
 
-**BlendGate v1.1** catches delivery defects **before you send**:
+**BlendGate v1.1.2** catches delivery defects **before you send**:
 
 | Capability | Description |
 | :--- | :--- |
@@ -101,19 +101,19 @@ Sending a `.blend` project to a client, teammate, or render farm often fails sil
 
 | Read-Only Audit & Farm Preflight | Daylight Studio Theme | A4 Sign-Off Report |
 | :---: | :---: | :---: |
-| ![Audit](https://blendgate.pages.dev/assets/screens/02_audit_working_state.png) | ![Daylight](https://blendgate.pages.dev/assets/screens/10_light_mode_workbench.png) | ![PDF](https://blendgate.pages.dev/assets/screens/09_a4_signoff_report.png) |
+| ![Audit](./docs/screens/02_audit_working_state.png) | ![Daylight](./docs/screens/10_light_mode_workbench.png) | ![PDF](./docs/screens/09_a4_signoff_report.png) |
 
 ### Download & Verify
 
 - **Official Website**: https://blendgate.pages.dev
 - **Latest Release (Windows x64 Portable & macOS Apple Silicon / Intel)**: [GitHub Releases Latest](https://github.com/dglpro/BlendGate/releases/latest)
-- **v1.1.0 SHA-256 Checksums**:
+- **v1.1.2 SHA-256 Checksums**:
   ```text
-  bf5a8d60d4808a97409d0547833b1e8608c47450a685fe2edd6e48a04047b9fb  BlendGate-v1.1-win-x64.zip
-  4a8067b9e8cd487f3570d87389551d04b715b4ca54a5ac07f35d2492a5b1bd0e  BlendGate-v1.1.0-macos-arm64.dmg
-  6187ac592fe24113f9d3b4383c086106250b773000ce52698783d8d628b3902b  BlendGate-v1.1.0-macos-arm64.zip
-  3ba9940712eec751982be21a251d60f76a24028d5d15d336121922af18589a35  BlendGate-v1.1.0-macos-x64.dmg
-  56f1a8dc171a21b92251996a26766a1328d25510ae9c4e3f6c4f1a517b7722da  BlendGate-v1.1.0-macos-x64.zip
+  257c85e22ec5d9d39d1084985558e3191409b621818ae9c770fcfbd0f2578cdb  BlendGate-v1.1.2-win-x64.zip
+  424708d0841f788fb74f89fa932a9b3266414afc9a8b48c347ac53d90eeb1aa1  BlendGate-v1.1.2-macos-arm64.zip
+  d52dff56a5b8503754a19c5d91c4167493c44903084d80205e2cd962db80095d  BlendGate-v1.1.2-macos-arm64.dmg
+  086db59201288c4e4bc7c20598e8a0bb995df1b3dd986203218d579eea6ffdf8  BlendGate-v1.1.2-macos-x64.zip
+  3d6bbad6c48b607b56d794ef22d46d48c0870c9006b05758a64499ff7ed7f4f8  BlendGate-v1.1.2-macos-x64.dmg
   ```
 - **Windows SmartScreen Note**: Independent unsigned build. Verify SHA-256 above, then choose **More info -> Run anyway** on first launch.
 - **macOS Unsigned Launch**: Right-click **Open**, or run `xattr -cr /Applications/BlendGate.app`.

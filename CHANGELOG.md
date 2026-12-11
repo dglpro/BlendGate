@@ -1,5 +1,21 @@
 # Changelog
 
+## v1.1.2
+
+- **ZIP Direct Verification & Integrity Hardening**: Strictly requires every in-package dependency consumed by Blender to be registered in `manifest.sha256.json` before awarding `VERIFIED` (revoking `VERIFIED` to `TAMPERED` if an unhashed extra asset is referenced). Added member-count and declared/streamed byte extraction budgets with automatic cleanup on abort.
+- **Entry Selection & Diff Reliability**: Rejects mismatched sibling manifests on loose `.blend` inputs and flags ambiguous multi-scene top-level third-party ZIPs; Version Diff now samples shared overlapping timeline frames and preserves unknown historical hashes instead of hashing present-day disk files.
+- **Smart Relinker & Verification Edge Cases**: Relink scan invalidates stale cached audits when `.blend` or dependencies change on disk, supports dotted cache directory names (e.g. `sim.v1`), and honors `--max-frames` during isolated acceptance. Intentional pure-black or magenta frames that match the baseline within tolerance now emit `WARN` instead of false `FAIL`.
+- **Desktop Updater, Logs & PDF Cache**: Desktop update checker now routes `win32-x64`, `darwin-arm64`, and `darwin-x64` to platform-specific or release URLs (never sending macOS users to the Windows ZIP); log drawer includes OOM sequential retry logs; PDF export verifies trailer and xref integrity before reusing cached PDFs.
+
+## v1.1.1
+
+- **Real-World Blind Stress-Test Fixes** (verified on official Blender scenes `classroom`, `UDIM_monster`, `lava_fluid-viscosity-demo`, and `blender-5.2-splash`):
+  - Prevented unbaked fluid domains defaulting to `/tmp` or `C:\tmp\` from sweeping unrelated OS files.
+  - Recognized Blender 4.3–5.2 bundled Essentials brush libraries as `BUNDLED_LIBRARY` without false `PATH_ESCAPE` or duplication.
+  - Prevented in-memory baked particle systems from emitting bogus `//blendcache_*` coverage issues.
+  - Added memory-aware sequential verification rendering with OOM retry fallback for heavy scenes.
+- Wired official Afdian creator storefront links across desktop and website.
+
 ## v1.1.0
 
 - **Asset Hygiene & Cautious Isolated Bloat Cleanup**: Read-only audit now reports unreferenced orphan datablocks (while preserving Fake-User protected data), oversized (>4K) textures, color-space mismatches, and unbaked simulations. Opt-in `--purge-orphans` (default OFF) cleans unreferenced local orphans strictly inside the isolated delivery copy without touching the source `.blend`.

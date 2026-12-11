@@ -477,6 +477,8 @@ def file_info(file):
         info = None
     file["exists"] = info is not None and stat.S_ISREG(info.st_mode)
     file["bytes"] = info.st_size if file["exists"] else 0
+    if file["exists"]:
+        file["file_signature"] = list(file_signature(info))
 
 
 def describe(kind, item, owner, usages, ranges, object_users):
@@ -1006,7 +1008,9 @@ def version_issue(error, path):
 
 def incompatible_audit(entry, header, version, error):
     saved_version = ".".join(map(str, header.version)) if header.version else None
-    return {"entry": str(entry), "owners": [str(entry)], "entry_bytes": entry.stat().st_size,
+    info = entry.stat()
+    return {"entry": str(entry), "owners": [str(entry)], "entry_bytes": info.st_size,
+            "entry_mtime_ns": info.st_mtime_ns, "entry_signature": list(file_signature(info)),
             "geometry": {}, "scene_meta": {"blender_version": version, "blend_file_version": saved_version,
                                           "is_compressed_blend": header.compression is not None},
             "references": [], "issues": [version_issue(error, entry)], "size": {},
@@ -1017,6 +1021,7 @@ def audit(entry, package_root=None, replacements=None, *, hash_cache=None):
     entry = Path(entry).resolve()
     package_root = Path(package_root).resolve() if package_root is not None else None
     replacements = replacements or {}
+    entry_info = entry.stat()
     header = blend_header(entry)
     try:
         scene = open_scene(bpy, entry, header=header)
@@ -1185,7 +1190,8 @@ def audit(entry, package_root=None, replacements=None, *, hash_cache=None):
                             if row[0] not in linked_users.get(key, ()))
     return {"entry": str(entry), "owners": list(owners.values()), "geometry": snapshot, "scene_meta": meta,
             "references": references, "issues": list(unique.values()), "size": size_breakdown(references, owners),
-            "entry_bytes": entry.stat().st_size,
+            "entry_bytes": entry_info.st_size, "entry_mtime_ns": entry_info.st_mtime_ns,
+            "entry_signature": list(file_signature(entry_info)),
             "hygiene": hygiene_summary(orphans, oversized.values(), color_findings.values(), simulations.values()),
             "farmSafety": farm_safety(references, outputs, package_root)}
 

@@ -317,7 +317,7 @@ def package_options(manifest):
 
 
 def checked_manifest(root, *, check_hashes=True, preverified_manifest=None, known_hashes=None,
-                     manifest_sha256=None, allowed_extra=(), verified_hashes=None):
+                     manifest_sha256=None, allowed_extra=(), verified_hashes=None, selected_entry=None):
     """Validate a directory manifest; only an in-process build may supply digests to reuse."""
     path = root / MANIFEST
     if not path.exists() and not path.is_symlink() and preverified_manifest is None and manifest_sha256 is None:
@@ -331,7 +331,9 @@ def checked_manifest(root, *, check_hashes=True, preverified_manifest=None, know
         if hashlib.sha256(data).hexdigest() != manifest_sha256:
             raise ValueError("解压后交付清单发生变化。")
         manifest = json.loads(data.decode("utf-8"))
-    expected, _ = manifest_entries(manifest)
+    expected, declared_entry = manifest_entries(manifest)
+    if selected_entry is not None and (root / declared_entry).resolve() != selected_entry.resolve():
+        raise ValueError("所选工程与指纹清单声明的入口工程不一致。")
     if preverified_manifest is not None and manifest != preverified_manifest:
         raise ValueError("打包后交付清单发生变化。")
 

@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Export a verified package and its acceptance reports using Blender's Python."""
 
 from hashlib import sha256
@@ -189,6 +190,11 @@ def add_verified(archive, path, name, record):
 
 def export(package, report_dir, destination, report_digest):
     package, report_dir = package.resolve(strict=True), report_dir.resolve(strict=True)
+    result_path = report_dir / "result.json"
+    if result_path.is_file():
+        result = json.loads(result_path.read_text(encoding="utf-8"))
+        if (result.get("textureOptimization") or {}).get("status") == "REJECTED":
+            raise ValueError("Rejected texture optimization cannot be exported.")
     destination = destination.parent.resolve(strict=True) / destination.name
     if destination.suffix.casefold() != ".zip" or destination.is_symlink() or inside(destination, package):
         raise ValueError("请选择交付包目录外的普通 .zip 路径。")

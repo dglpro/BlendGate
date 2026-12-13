@@ -11,6 +11,8 @@ import stat
 import struct
 from zipfile import BadZipFile, ZipFile
 
+import bg_vram
+
 try:
     import bpy
     from mathutils import Vector
@@ -447,16 +449,16 @@ def scan_usage(entry):
 
 
 def packed_entries(item):
-    if getattr(item, "is_missing", False):
-        return []
-    files = getattr(item, "packed_files", ())
-    if files:
-        return [{"raw": f.filepath, "bytes": f.packed_file.size, "tile": f.tile_number,
-                 "sha256": hashlib.sha256(f.packed_file.data).hexdigest()}
-                for f in files if f.packed_file]
-    packed = getattr(item, "packed_file", None)
-    return [{"raw": item.filepath, "bytes": packed.size,
-             "sha256": hashlib.sha256(packed.data).hexdigest()}] if packed else []
+    rows = []
+    for raw, number, block in bg_vram.packed_blocks(item):
+        row = {"raw": raw, "bytes": block.size, "sha256": None}
+        if number is not None:
+            row["tile"] = number
+        if 0 <= block.size <= bg_vram.MAX_PACKED:
+            with memoryview(block.data) as payload:
+                row["sha256"] = hashlib.sha256(payload).hexdigest()
+        rows.append(row)
+    return rows
 
 
 def ref_record(kind, name, owner, raw):
@@ -481,7 +483,7 @@ def file_info(file):
         file["file_signature"] = list(file_signature(info))
 
 
-def describe(kind, item, owner, usages, ranges, object_users):
+def describe(kind, item, owner, usages, ranges, object_users, *, header_only=False):
     ref = ref_record(kind, item.name, owner, item.filepath)
     path = Path(ref["lexical"])
     mode = item.source if kind in {"IMAGE", "MOVIE_CLIP"} else kind
@@ -489,7 +491,10 @@ def describe(kind, item, owner, usages, ranges, object_users):
     ref.update(source=mode, objects=sorted(usage.get("objects", set()) | object_users.get(item.as_pointer(), set())),
                materials=sorted(usage.get("materials", ())))
     if kind == "IMAGE":
-        ref.update(image_metadata(item))
+        if header_only:
+            ref.update(colorspace=item.colorspace_settings.name, format=None, dimensions=None)
+        else:
+            ref.update(image_metadata(item))
     packed = packed_entries(item)
     ref["packed_files"] = packed
     ref["packed"] = bool(packed)
@@ -1017,17 +1022,52 @@ def incompatible_audit(entry, header, version, error):
             "hygiene": hygiene_summary(empty_orphan_counts()), "farmSafety": farm_safety()}
 
 
-def audit(entry, package_root=None, replacements=None, *, hash_cache=None):
+def _header_scene(path, header=None):
+    bpy.context.preferences.use_preferences_save = False
+    bpy.context.preferences.filepaths.use_auto_save_temporary_files = False
+    scene = open_scene(bpy, path, header=header)
+    for item in bpy.data.scenes:
+        for name in ("use_texture_cache", "use_auto_generate_texture_cache", "use_persistent_data"):
+            if hasattr(item.render, name):
+                setattr(item.render, name, False)
+    return scene
+
+
+def _unavailable(entry, header, error, info):
+    if isinstance(error, BlendVersionIncompatible):
+        result = incompatible_audit(entry, header, bpy.app.version_string, error)
+    else:
+        result = {"entry": str(entry), "owners": [str(entry)], "entry_bytes": info.st_size if info else None,
+                  "entry_mtime_ns": info.st_mtime_ns if info else None,
+                  "entry_signature": list(file_signature(info)) if info else None,
+                  "geometry": {}, "scene_meta": {"blender_version": bpy.app.version_string},
+                  "references": [], "size": {}, "hygiene": hygiene_summary(empty_orphan_counts()),
+                  "farmSafety": farm_safety(), "issues": [issue("RESOURCE_UNREADABLE", "FAIL",
+                      {"resolved": str(entry)}, detail="无法打开工程文件。", diagnostic=str(error))]}
+    result.update(inventoryMode="vram-header", vramProfile=bg_vram.unavailable())
+    return result
+
+
+def audit(entry, package_root=None, replacements=None, *, hash_cache=None, vram_profile=False):
     entry = Path(entry).resolve()
     package_root = Path(package_root).resolve() if package_root is not None else None
     replacements = replacements or {}
-    entry_info = entry.stat()
-    header = blend_header(entry)
+    entry_info = header = None
     try:
-        scene = open_scene(bpy, entry, header=header)
+        entry_info = entry.stat()
+        if vram_profile and not stat.S_ISREG(entry_info.st_mode):
+            raise ValueError("Expected a regular .blend file.")
+        header = blend_header(entry)
+        scene = _header_scene(entry, header) if vram_profile else open_scene(bpy, entry, header=header)
     except BlendVersionIncompatible as error:
+        if vram_profile:
+            return _unavailable(entry, header, error, entry_info)
         return incompatible_audit(entry, header, bpy.app.version_string, error)
-    snapshot = geometry(scene)
+    except (OSError, RuntimeError, ValueError) as error:
+        if vram_profile:
+            return _unavailable(entry, header, error, entry_info)
+        raise
+    snapshot = {} if vram_profile else geometry(scene)
     ranges = frame_ranges(bpy.data.scenes, ())
     meta = scene_meta(scene, header)
     visible = scan_usage(entry)
@@ -1047,11 +1087,16 @@ def audit(entry, package_root=None, replacements=None, *, hash_cache=None):
         event("audit", "正在扫描 Blender 工程", path=str(owner), scanned=len(owners))
         if owner != entry:
             try:
-                open_scene(bpy, owner)
+                if vram_profile:
+                    _header_scene(owner)
+                else:
+                    open_scene(bpy, owner)
             except BlendVersionIncompatible as error:
                 issues.append(version_issue(error, owner))
                 continue
-            except RuntimeError as exc:
+            except (OSError, RuntimeError, ValueError) as exc:
+                if not vram_profile and not isinstance(exc, RuntimeError):
+                    raise
                 issues.append(issue("LIBRARY_MISSING", "FAIL", {"resolved": str(owner)},
                                     detail="Blender 无法打开此外链库。", diagnostic=str(exc)))
                 continue
@@ -1059,8 +1104,9 @@ def audit(entry, package_root=None, replacements=None, *, hash_cache=None):
                 for k, values in usage.items():
                     visible[use_key][k].update(values)
         local_spares[key] = list(orphan_inventory())
-        for found in oversized_textures():
-            oversized.setdefault(tuple(found.values()), found)
+        if not vram_profile:
+            for found in oversized_textures():
+                oversized.setdefault(tuple(found.values()), found)
         color_space_uses(owner, colors, data_images)
         for found in unbaked_simulations(owner):
             simulations.setdefault(tuple(found.values()), found)
@@ -1076,7 +1122,8 @@ def audit(entry, package_root=None, replacements=None, *, hash_cache=None):
             actual_owner = library_path(parent, owner)
             ref_key = (path_key(actual_owner), kind, item.name)
             if ref_key not in records or not parent:
-                ref = describe(kind, item, actual_owner, visible, active_ranges, object_users)
+                ref = describe(kind, item, actual_owner, visible, active_ranges, object_users,
+                               header_only=vram_profile)
                 ref["missing_id"] = item.is_missing
                 identify(ref)
                 records[ref_key] = ref
@@ -1106,6 +1153,24 @@ def audit(entry, package_root=None, replacements=None, *, hash_cache=None):
                 if (candidate or row["exists"]) and (package_root is None or inside(dependency, package_root)):
                     pending.append(dependency)
                     linked_users[path_key(dependency)].update(map(datablock_key, libraries[item]))
+        if vram_profile and owner == entry:
+            def owner_of(block):
+                return library_path(block.library, entry)
+
+            def reference_for(image):
+                actual = owner_of(image)
+                identity = (path_key(actual), "IMAGE", image.name)
+                if identity not in records:
+                    # Generated or pathless images have no external dependency to hash.
+                    ref = identify(ref_record("IMAGE", image.name, actual, image.filepath))
+                    ref.update(source=image.source, packed_files=packed_entries(image),
+                               tiles_declared=[tile.number for tile in image.tiles] if image.source == "TILED" else [],
+                               tiles_by_uv=[], colorspace=image.colorspace_settings.name, dimensions=None, format=None)
+                    ref["packed"] = bool(ref["packed_files"])
+                    records[identity] = ref
+                return records[identity]
+
+            ledger = bg_vram.profile(scene, bpy.context.view_layer, owner_of, reference_for)
         for ref, item, property_name in special_bindings(owner):
             identify(ref)
             known_raw.update((ref["raw"], getattr(item, property_name), *ref.pop("alternate_raw", [])))
@@ -1149,6 +1214,7 @@ def audit(entry, package_root=None, replacements=None, *, hash_cache=None):
                   if ref["kind"] != "OTHER" or ref["resolved"].casefold() not in library_targets]
     references.extend(usd_static_references(references, replacements, package_root))
     hashes, images = {}, {}
+    changed = False
     for ref in references:
         for file in ref["files"]:
             if not file["exists"] or (package_root and not inside(file["real_path"], package_root)):
@@ -1165,8 +1231,15 @@ def audit(entry, package_root=None, replacements=None, *, hash_cache=None):
                         if not cached or cached.signature != file_signature(info):
                             cached = hash_cache[real] = snapshot_digest(path, info)
                         hashes[real] = cached.sha256
+                if (vram_profile and "file_signature" in file
+                        and file["file_signature"] != list(file_signature(Path(real).stat()))):
+                    changed = True
+                    issues.append(issue("RESOURCE_UNREADABLE", "FAIL", ref, file=file,
+                                        detail="盘点期间资源发生变化，无法确认指纹。"))
+                    continue
                 file["sha256"] = hashes[real]
-                if ref["kind"] in {"IMAGE", "VSE_IMAGE", "MOVIE_CLIP", "USD_ASSET"} and Path(real).suffix.casefold() in IMAGE_EXTENSIONS:
+                if (not vram_profile and ref["kind"] in {"IMAGE", "VSE_IMAGE", "MOVIE_CLIP", "USD_ASSET"}
+                        and Path(real).suffix.casefold() in IMAGE_EXTENSIONS):
                     if real not in images:
                         images[real] = inspect_image(Path(real))
                     metadata = images[real]
@@ -1183,12 +1256,37 @@ def audit(entry, package_root=None, replacements=None, *, hash_cache=None):
                 issues.append(issue("RESOURCE_UNREADABLE", "FAIL", ref, file=file,
                                     detail="资源存在，但无法读取其内容以计算指纹。"))
     issues.extend(check_references(references, package_root or entry.parent, package_root is not None))
+    if vram_profile:
+        refs = {ref["ref_id"]: ref for ref in references}
+        try:
+            if file_signature(entry_info) != file_signature(entry.stat()):
+                raise OSError("Source changed during inventory")
+        except OSError as error:
+            issues.append(issue("RESOURCE_UNREADABLE", "FAIL", {"resolved": str(entry)},
+                                detail="盘点期间源工程发生变化或不可读取。", diagnostic=str(error)))
+            changed = True
+        if changed or any(row["code"] == "VERSION_INCOMPATIBLE" for row in issues):
+            ledger = bg_vram.unavailable()
+        else:
+            if any(row["code"] == "LIBRARY_MISSING" for row in issues):
+                ledger["gaps"].append(dict(code=bg_vram.PARTIAL, refId=None,
+                                           detail="Missing library; linked geometry may be incomplete"))
+            limited = {g["refId"] for g in ledger["gaps"] if g["code"] == bg_vram.LIMIT}
+            for ref in references:
+                if ref["ref_id"] not in limited and any(p["sha256"] is None for p in ref["packed_files"]):
+                    ledger["gaps"].append(dict(code=bg_vram.LIMIT, refId=ref["ref_id"],
+                                               detail="Packed fingerprint exceeds 64 MiB"))
+            if ledger["gaps"]:
+                ledger["coverage"] = "PARTIAL"
+        for gap in ledger["gaps"]:
+            issues.append(issue(gap["code"], "WARN", refs.get(gap["refId"]), detail=gap["detail"]))
     unique = {(i["code"], i["path"], i["name"], i["detail"], tuple(i["frames"])): i for i in issues}
     color_findings = {tuple(row.values()): row for key, row in colors.items()
                       if row["expected"] == "Non-Color" or key[0] not in data_images}
     orphans = orphan_counts(row for key, inventory in local_spares.items() for row in inventory
                             if row[0] not in linked_users.get(key, ()))
-    return {"entry": str(entry), "owners": list(owners.values()), "geometry": snapshot, "scene_meta": meta,
+    return {**({"inventoryMode": "vram-header", "vramProfile": ledger} if vram_profile else {}),
+            "entry": str(entry), "owners": list(owners.values()), "geometry": snapshot, "scene_meta": meta,
             "references": references, "issues": list(unique.values()), "size": size_breakdown(references, owners),
             "entry_bytes": entry_info.st_size, "entry_mtime_ns": entry_info.st_mtime_ns,
             "entry_signature": list(file_signature(entry_info)),

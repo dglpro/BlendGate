@@ -1,4 +1,5 @@
-"""BlendGate engine primitives. SPDX-License-Identifier: MIT"""
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""BlendGate engine primitives. Original MIT-licensed code retained under its MIT terms."""
 
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
@@ -478,6 +479,34 @@ def image_metadata(image):
     return {"colorspace": colorspace, "format": file_format, "dimensions": dimensions}
 
 
+def exr_attributes(stream):
+    """Iterate the first OpenEXR header after the magic/version (also used by the bounded probe)."""
+    def field():
+        value = bytearray()
+        for _ in range(256):
+            char = stream.read(1)
+            if char == b"\0":
+                return bytes(value)
+            if not char:
+                break
+            value.extend(char)
+        raise ValueError("OpenEXR 字段名无效。")
+
+    for _ in range(512):
+        name = field()
+        if not name:
+            return
+        kind = field()
+        length, = struct.unpack("<I", stream.read(4))
+        if length > 16 * 1024 * 1024:
+            raise ValueError("OpenEXR 属性过大。")
+        data = stream.read(length)
+        if len(data) != length:
+            raise ValueError("OpenEXR 属性不完整。")
+        yield name, kind, data
+    raise ValueError("OpenEXR 属性过多。")
+
+
 def exr_metadata(path):
     """Read the display window and layer flags even when Blender cannot expose one pixel buffer."""
     with Path(path).open("rb") as stream:
@@ -488,31 +517,10 @@ def exr_metadata(path):
         if version & 0xff not in (1, 2):
             return None
 
-        def field():
-            value = bytearray()
-            for _ in range(256):
-                char = stream.read(1)
-                if char == b"\0":
-                    return bytes(value)
-                if not char:
-                    break
-                value.extend(char)
-            raise ValueError("OpenEXR 字段名无效。")
-
         windows = {}
         channels = []
-        for _ in range(512):
-            name = field()
-            if not name:
-                break
-            kind = field()
-            length, = struct.unpack("<I", stream.read(4))
-            if length > 16 * 1024 * 1024:
-                return None
-            data = stream.read(length)
-            if len(data) != length:
-                return None
-            if name in (b"displayWindow", b"dataWindow") and kind == b"box2i" and length == 16:
+        for name, kind, data in exr_attributes(stream):
+            if name in (b"displayWindow", b"dataWindow") and kind == b"box2i" and len(data) == 16:
                 windows[name] = struct.unpack("<4i", data)
             elif name == b"channels" and kind == b"chlist":
                 at = 0
@@ -520,8 +528,6 @@ def exr_metadata(path):
                     end = data.index(0, at)
                     channels.append(data[at:end])
                     at = end + 17
-        else:
-            return None
         window = windows.get(b"displayWindow") or windows.get(b"dataWindow")
         if not (window and channels and stream.read(1)):
             return None
@@ -539,17 +545,25 @@ def _png_chunk(kind, data):
 
 
 def read_rgb(path):
+    return read_rgba(path)[:, :, :3]
+
+
+def read_rgba(path, *, raw=False):
     import bpy
     import numpy as np
 
     image = bpy.data.images.load(str(path), check_existing=False)
     try:
+        if raw:
+            image.colorspace_settings.name = "Non-Color"
+            image.alpha_mode = "CHANNEL_PACKED"
+            image.reload()
         width, height = image.size
         if not width or not height:
             raise ValueError(f"无法读取画面尺寸：{path}")
         pixels = np.empty(width * height * 4, dtype=np.float32)
         image.pixels.foreach_get(pixels)
-        return pixels.reshape(height, width, 4)[:, :, :3]
+        return pixels.reshape(height, width, 4)
     finally:
         bpy.data.images.remove(image)
 

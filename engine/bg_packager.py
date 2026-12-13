@@ -13,14 +13,42 @@ from zipfile import ZipFile
 
 import bpy
 
-from bg_audit import (USD_ASSET, USD_SUFFIXES, datablock_key, datablocks, identify, issue, library_path, library_users,
+from bg_audit import (USD_ASSET, USD_SUFFIXES, _header_scene, datablock_key, datablocks, identify, issue, library_path, library_users,
                       local_orphans, orphan_inventory, special_bindings)
 from bg_common import (FARM_RELATIVE, MANIFEST, PACKAGE_METADATA, FileDigest, blender_relative, event, file_signature,
                        inside, map_file_checks, open_scene, path_digest, path_key, portable_parts, safe_name,
-                       sha256, snapshot_digest,
+                       package_options, reparse_point, sha256, snapshot_digest,
                        unsafe_render_path, utc_now, walk_files, write_json)
 
 MAPPING = "path_mapping.json"
+
+
+def check_tree(folder):
+    """Do not let walk_files silently prune a junction in a tree about to be published."""
+    if not folder.is_dir() or reparse_point(folder):
+        raise ValueError("Expected a private staging directory")
+    pending = [folder]
+    while pending:
+        for path in pending.pop().iterdir():
+            if reparse_point(path) or not inside(path, folder):
+                raise ValueError(f"Unexpected link in staging: {path}")
+            if path.is_dir():
+                pending.append(path)
+            elif not path.is_file() or path.stat().st_nlink != 1:
+                raise ValueError(f"Expected an isolated regular file: {path}")
+
+
+def reseal(folder, entry, mapping, baseline):
+    """An edited tree must never reuse the original package's digest cache."""
+    check_tree(folder)
+    write_json(folder / MAPPING, mapping)
+    manifest = manifest_contents(folder, entry)
+    manifest.update(package_options(baseline))
+    if manifest.get("farmNormalization", {}).get("enabled"):
+        if any(not FARM_RELATIVE.fullmatch(row["path"]) for row in manifest["files"]):
+            raise ValueError("Invalid farm path in candidate")
+    write_json(folder / MANIFEST, manifest)
+    return manifest
 
 
 def manifest_contents(folder, entry, known_hashes=None, *, digests=None):
@@ -397,7 +425,10 @@ def build(audit, target, ascii_only=False, replacements=None, *, purge_orphans=F
         for index, (key, owner) in enumerate(reversed(list(owners.items())), 1):
             destination = outputs[key]
             event("package", "正在写入交付副本", path=str(owner), current=index, total=len(owners))
-            open_scene(bpy, owner)
+            if audit.get("inventoryMode") == "vram-header":
+                _header_scene(owner)
+            else:
+                open_scene(bpy, owner)
             for kind, item, _, property_name in datablocks(local=True):
                 ref_id = identify({"owner": key, "kind": kind, "name": item.name})["ref_id"]
                 if ref_id in rewrites:

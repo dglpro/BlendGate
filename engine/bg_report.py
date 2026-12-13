@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Acceptance documents with a twelve-column A4 grid."""
 
 import base64
@@ -9,9 +10,10 @@ from pathlib import Path
 import re
 
 from bg_common import MANIFEST, sha256 as file_hash, walk_files
-from bg_report_copy import EN, ISSUES_EN, copy_for
+from bg_report_copy import EN, ISSUES_EN, TEXTURE_LABELS, copy_for
 
 CODE_TO_ZH_LABEL = {
+    **{key: labels[0] for key, labels in TEXTURE_LABELS.items()},
     "VERSION_INCOMPATIBLE": "Blender 版本过低，无法读取高版本工程",
     "MISSING_FILE": "资源文件缺失", "MISSING_TILE": "UDIM 瓦片缺失", "MISSING_FRAME": "序列帧缺口",
     "MISSING_LIB": "外链库缺失", "LIBRARY_MISSING": "外链库缺失", "MISSING_CACHE": "模拟缓存缺失",
@@ -118,7 +120,22 @@ def issue_row(row, index, lang, root=None):
     if paths:
         affected += ("<br>" if affected else "") + paths
     code = row.get("code")
-    if lang == "en-US":
+    if code in TEXTURE_LABELS:
+        label = TEXTURE_LABELS[code][lang == "en-US"]
+        description = {
+            "JPEG/TIFF requires OpenImageIO": "未安装 OpenImageIO，保留 JPEG/TIFF 原文件。",
+            "Compositing is disabled in the sampling worker": "合成器可能改变画面，抽帧无法验证。",
+            "Dynamic simulation cannot be verified by sparse frames": "动态模拟无法通过稀疏抽帧验证。",
+            "Sequencer output cannot verify material changes": "序列器输出无法验证材质改动。",
+            "Missing camera or unsupported render engine": "缺少相机或使用了不支持的渲染引擎。",
+            "Engine-specific shader or dynamic node simulation": "引擎专用材质或动态节点无法验证。",
+        }.get(row.get("detail"))
+        detail = [tr(description) if description else label]
+        if code == "TEXOPT_VISUAL_REJECTED" and row.get("detail", "").startswith("F"):
+            metrics = {"mad_pct": "MAD", "changed_pixel_pct": tr("变化像素"), "max_diff_pct": tr("最大差值"),
+                       "alpha_changed_pct": tr("透明度变化"), "black": tr("纯黑画面")}
+            detail = [re.sub(r"[a-z_]+", lambda m: metrics.get(m[0], m[0]), row["detail"])]
+    elif lang == "en-US":
         label, advice = ISSUES_EN.get(code, ("Other finding", "Review the affected items and check the run log."))
         detail = [advice]
         for key, copy in (("magenta", "洋红像素占 {value}%"), ("black", "纯黑像素占 {value}%"),
@@ -229,7 +246,13 @@ figcaption,.frame-note {{ font-size:7pt }} .frame-note {{ display:flex; gap:3mm;
   .final-sheet {{ min-height:260mm; display:flex; flex-direction:column }}
   .final-sheet .signoff {{ margin-top:auto }}
 }}
-@media screen and (max-width:700px) {{ main {{ padding:0 5mm }} }}
+@media screen {{
+  :root {{ font-size:14.5px; line-height:1.5 }}
+  main {{ width:min(820px,100%); padding:0 20px; margin:28px auto }}
+  h2 {{ font-size:16px }} table {{ font-size:13.5px; line-height:1.45 }}
+  .document-id,.digest,figcaption,.frame-note,.signoff small {{ font-size:12.5px }}
+  .frame-note {{ flex-wrap:wrap }}
+}}
 </style></head><body><main>{content}</main></body></html>
 """, encoding="utf-8")
 
@@ -242,6 +265,74 @@ def report_identity(acceptance):
     record = {"geometry": acceptance["delivery_audit"].get("geometry"), "issues": acceptance["issues"],
               "dependencies": acceptance["delivery_audit"].get("references", [])}
     return sha256(json.dumps(record, sort_keys=True, ensure_ascii=False).encode("utf-8")).hexdigest(), "验收记录"
+
+
+def texture_sections(result, lang):
+    tr = copy_for(lang)
+    audit = result.get("audit") or result["acceptance"]["delivery_audit"]
+    profile, opt = audit.get("vramProfile"), result.get("textureOptimization")
+    names = {r.get("ref_id"): r.get("name") for r in audit.get("references", [])}
+    coverage = {"COMPLETE_FOR_MODEL": "模型内完整", "PARTIAL": "部分覆盖", "UNAVAILABLE": "不可用"}
+
+    def mb(value):
+        return "—" if value is None else f"{value / 1_000_000:,.4f} MB"
+
+    def label(code):
+        return TEXTURE_LABELS[code][lang == "en-US"]
+
+    def dims(size):
+        return " × ".join(map(str, size)) if size else "—"
+
+    content = ""
+    if profile:
+        rows = [("已知项", mb(profile["knownBytes"])), ("覆盖范围", tr(coverage[profile["coverage"]])),
+                ("贴图", mb(profile["textureBytes"])), ("几何体", mb(profile["meshBytes"])),
+                ("实例", mb(profile["instanceBytes"]))]
+        body = facts(rows, tr) + f'<p class="muted">{h(tr("显存为 GPU 等效估算，不代表实际峰值。1 MB = 1,000,000 字节。"))}</p>'
+        if profile["gaps"]:
+            body += table(("覆盖缺口", "涉及对象"),
+                          [(h(label(g["code"])), h(names.get(g["refId"]) or profile["scene"]))
+                           for g in profile["gaps"]], tr)
+        content += section(tr("显存估算"), body)
+    if not opt:
+        return content
+    status = {"APPLIED": "已应用", "SKIPPED": "已跳过", "REJECTED": "已拒绝，未发布交付包"}
+    presets = {"conservative": "保守", "balanced": "均衡", "aggressive": "激进"}
+    roles = {"HERO_COLOR": "主色", "NORMAL": "切线法线", "DATA_SCALAR": "标量数据",
+             "HDRI_ENV": "环境光", "DISPLACEMENT_HEIGHT": "位移高度", "UNKNOWN_CONSERVATIVE": "用途不明"}
+    summary = " · ".join(tr(t) for t in (presets[opt["preset"]], status[opt["status"]], "仅处理交付副本"))
+    rows = [(tr(title), mb(data["vramBytes"]), tr(coverage[data["coverage"]]), mb(data["diskBytes"]))
+            for title, data in (("未优化副本", opt["before"]), ("候选副本", opt["after"])) if data]
+    body = f"<p><strong>{h(summary)}</strong></p>" + table(("项目", "显存估算", "覆盖范围", "实测文件大小"), rows, tr)
+    if opt["status"] == "REJECTED":
+        reasons = [label(i["code"]) for i in result["issues"] if i["severity"] == "FAIL" and i["code"] in TEXTURE_LABELS]
+        body += f'<p>{h(tr("拒绝原因"))}: {h(" · ".join(reasons))}</p>'
+    items = []
+    for item in opt["items"]:
+        sizes = []
+        for tile in item["tiles"]:
+            prefix = f'{tile["tile"]}: ' if tile["tile"] is not None else ""
+            sizes.append(h(prefix + dims(tile["before"]) + " → " + dims(tile["after"])))
+        decision = tr("已缩小") if item["status"] == "RESIZED" else tr("已保留")
+        if item["code"]:
+            decision += " · " + label(item["code"])
+        items.append((h(names.get(item["refId"]) or item["refId"]), tr(roles[item["role"]]), h(decision),
+                      "<br>".join(sizes), str(item["degenerateNormals"])))
+    body += table(("名称", "贴图用途", "处理方式", "尺寸变化", "退化法线"), items, tr)
+    content += section(tr("贴图降采样"), body)
+    keys = ("mad_pct", "changed_pixel_pct", "max_diff_pct", "alpha_changed_pct")
+    metrics = [(str(frame["frame"]), *(f"{frame[k]:.4f}%" for k in keys)) for frame in opt["verification"]["frames"]]
+    body = ""
+    if metrics:
+        options = result["render_options"]
+        body += facts([("抽检设置", dims(options["resolution"]) + " · " +
+                        tr("每帧 {samples} 采样", samples=options["samples"]))], tr)
+        body += table(("帧", "MAD ≤ 0.10%", tr("变化像素") + " ≤ 0.50%", tr("最大差值") + " ≤ 12.00%",
+                       tr("透明度变化") + " ≤ 0.50%"), metrics, tr)
+        body += f'<p>{h(tr("仅代表本次抽检帧与渲染条件，不保证像素无损。"))}</p>'
+    else:
+        body = f'<p>{h(tr("未执行双路画面门禁。"))}</p>'
+    return content + section(tr("双路抽帧"), body)
 
 
 def render_report(path, result, studio, project, project_label=None, lang="zh-CN"):
@@ -263,7 +354,7 @@ def render_report(path, result, studio, project, project_label=None, lang="zh-CN
     elif integrity:
         bytes_total = sum(item.stat().st_size for item in walk_files(root) if item.is_file() and not item.is_symlink())
     else:
-        bytes_total = audit.get("entry_bytes", 0) + audit.get("size", {}).get("external_bytes", 0)
+        bytes_total = (audit.get("entry_bytes") or 0) + audit.get("size", {}).get("external_bytes", 0)
     engine = value_label(scene.get("render_engine"), lang)
     mode = tr("ZIP 包" if integrity else "文件夹")
     sizes = f"{scene['resolution_x']} × {scene['resolution_y']}" if "resolution_x" in scene else "—"
@@ -338,6 +429,8 @@ def render_report(path, result, studio, project, project_label=None, lang="zh-CN
         else:
             caption += " · " + tr("独立抽检")
         labels = ("寻回前渲染", "寻回后隔离渲染") if row.get("comparison") == "before_relink" else ("源工程渲染", "隔离还原渲染")
+        if result.get("textureOptimization"):
+            labels = ("未优化交付副本渲染", "候选副本渲染")
         cards.append(frame_card(row.get("baseline"), row["image"], row.get("heatmap_path"), caption, labels, tr))
     omitted = acceptance["unselected_missing_frames"]
     if omitted:
@@ -355,8 +448,11 @@ def render_report(path, result, studio, project, project_label=None, lang="zh-CN
     reason = acceptance.get("visual_skip_reason")
     blank = tr(reason if reason and (lang == "zh-CN" or reason in EN) else "没有生成可用的抽帧。")
     title = tr("工程交付验收签收函")
+    rejected = result.get("textureOptimization", {}).get("status") == "REJECTED"
     content = (header(studio, title, project, number, date, tr) + section(tr("交付概要"), overview) +
-               section(tr("验收结论"), stamp) + section(tr("交付指纹摘要"), facts(fingerprint_rows, tr)) +
-               section(tr("问题与处理清单"), faults) + frame_sheets(cards, blank, tr) + appendix)
+               section(tr("验收结论"), stamp) + section(tr("候选副本指纹" if rejected else "交付指纹摘要"),
+                                                     facts(fingerprint_rows, tr)) +
+               texture_sections(result, lang) + section(tr("问题与处理清单"), faults) +
+               frame_sheets(cards, blank, tr) + appendix)
     document(path, f"{project} · {title}", content, digest, lang)
 

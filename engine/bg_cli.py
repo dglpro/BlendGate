@@ -16,7 +16,7 @@ sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from bg_common import (MANIFEST, BlendVersionIncompatible, arguments, blend_header, check_blend_version, event,
-                       file_signature, inside, load_json, package_options, runtime_directory, status_of,
+                       file_signature, inside, load_json, package_options, reparse_point, runtime_directory, status_of,
                        unc_path, utc_now, walk_files, write_json)
 
 
@@ -58,11 +58,16 @@ def parse(argv):
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="action", required=True)
     audit = commands.add_parser("audit")
+    audit.add_argument("--vram-profile", action="store_true",
+                       help="Estimate static GPU residency from a .blend without decoding textures.")
     pack = commands.add_parser("pack-and-verify", aliases=["run"])
     verify = commands.add_parser("verify-existing", aliases=["verify"])
     detect = commands.add_parser("detect-blender")
     worker = commands.add_parser("_render", help=argparse.SUPPRESS)
     worker.add_argument("request", type=Path)
+    if argv and argv[0] == "_batch-render":
+        batch = commands.add_parser("_batch-render", allow_abbrev=False)
+        batch.add_argument("--request", type=Path, required=True)
     for command in (audit, pack, verify):
         command.add_argument("--blend", type=Path)
         command.add_argument("--input", type=Path)
@@ -77,6 +82,7 @@ def parse(argv):
         command.add_argument("--max-frames", type=positive, default=5)
         command.add_argument("--timeout", type=positive, default=1800)
     pack.add_argument("--ascii", action="store_true")
+    pack.add_argument("--texture-preset", choices=("off", "conservative", "balanced", "aggressive"), default="off")
     verify.add_argument("--package", type=Path)
     verify.add_argument("--baseline", type=Path, help="Audit result JSON or geometry snapshot JSON.")
     verify.add_argument("--baseline-frames", type=Path, help="Directory with frame_NNNN.png baseline images.")
@@ -119,7 +125,38 @@ def parse(argv):
     for command in (pack, verify, relink_apply, diff):
         command.add_argument("--magenta-threshold", type=percentage, default=.1)
         command.add_argument("--pixel-threshold", type=percentage, default=.5)
-    return parser.parse_args(argv)
+    args = parser.parse_args(argv)
+    if args.action == "_batch-render" and (len(argv) != 3 or argv[1] != "--request"
+                                           or not args.request.is_absolute()):
+        parser.error("Expected --request ABS_REQUEST_JSON")
+    if isolated_input(args):
+        source = args.blend or args.input
+        if (not source or (args.blend and args.input) or source.suffix.casefold() != ".blend"
+                or source.is_dir() or source.resolve().suffix.casefold() != ".blend"):
+            parser.error("This option requires exactly one .blend via --blend or --input")
+        check_profile_output(args.out, source)
+    return args
+
+
+def isolated_input(args):
+    return getattr(args, "vram_profile", False) or getattr(args, "texture_preset", "off") != "off"
+
+
+def check_profile_output(path, source):
+    # This is also called before a standalone Python launcher creates a child runtime.
+    if inside(path, source.resolve().parent):
+        raise ValueError("Output must be outside the read-only source tree.")
+    if os.name == "nt":
+        target = path.absolute()
+        if any(p.drive.upper() == "C:" or not re.fullmatch("[A-Z]:", p.drive.upper())
+               for p in (target, target.resolve())):
+            raise ValueError("Output requires a local non-C drive.")
+        for part in (*reversed(target.parents), target):
+            try:
+                if reparse_point(part):
+                    raise ValueError(f"Output traverses a reparse point: {part}")
+            except FileNotFoundError:
+                break
 
 
 def discover_blender():
@@ -387,6 +424,8 @@ def launch_blender(args, argv):
     run_dir = os.environ.get("BLENDGATE_RUN_DIR")
     if run_dir and Path(run_dir).is_absolute() and inside(args.out, run_dir):
         runtime = Path(run_dir) / "runtime" / "blender_fallback"
+        if isolated_input(args):
+            check_profile_output(runtime, args.blend or args.input)
         env = blender_env(runtime)
         return subprocess.run(command, cwd=runtime, stdin=subprocess.DEVNULL, env=env).returncode
     if sys.platform == "darwin":
@@ -394,6 +433,8 @@ def launch_blender(args, argv):
             return subprocess.run(command, stdin=subprocess.DEVNULL, env=blender_env(Path(directory))).returncode
     # Start outside the source and search trees. The worker validates the requested output itself.
     runtime = Path(__file__).resolve().parents[1] / ".cache" / f".engine-{os.getpid()}"
+    if isolated_input(args):
+        check_profile_output(runtime, args.blend or args.input)
     return subprocess.run(command, stdin=subprocess.DEVNULL, env=blender_env(runtime)).returncode
 
 
@@ -489,6 +530,9 @@ def run_relink(args, out, result):
 
 
 def run(args):
+    if args.action == "_batch-render":
+        from bg_render_worker import run_worker
+        return run_worker(args.request)
     if args.action == "_render":
         from bg_verify import render_worker
 
@@ -532,14 +576,17 @@ def run(args):
     path = getattr(args, "input", None) or getattr(args, "package", None) or args.blend
     if path is None:
         raise ValueError("请提供 --input、--blend 或 --package。")
-    path = path.resolve(strict=True)
+    profile = getattr(args, "vram_profile", False)
+    path = path.resolve(strict=not profile)
     supplied = args.blend if args.blend is not None and (args.input or getattr(args, "package", None)) else None
     # Resolve an explicit entry before output creation so an invalid input never changes its tree.
     protected = [path] if path.is_dir() else [path.parent] if path.suffix.casefold() == ".blend" else []
     new_output(out, protected)
     current_action = action
     try:
-        if path.suffix.casefold() == ".zip" and path.is_file():
+        if profile:
+            root, entry, integrity = path.parent, path, None
+        elif path.suffix.casefold() == ".zip" and path.is_file():
             try:
                 root, entry, integrity = packaged_input(path, None, out)
             except (BadZipFile, ValueError) as exc:
@@ -572,12 +619,18 @@ def run(args):
             result.update(audit=inventory, issues=initial, status="FAIL")
             result["acceptance"] = audit_without_render(inventory, root, initial, "压缩包指纹门禁未通过。")
         elif current_action == "audit":
-            inventory = audit(entry, package_root=root if integrity or path.is_dir() else None)
+            inventory = audit(entry, package_root=root if integrity or path.is_dir() else None,
+                              vram_profile=profile)
             inventory["issues"].extend(initial)
             result.update(audit=inventory, issues=inventory["issues"], status=status_of(inventory["issues"]))
             if integrity:
                 result["acceptance"] = audit_without_render(inventory, root, inventory["issues"],
                                                            "本次执行资源审计，未安排抽帧。")
+        elif current_action == "pack-and-verify" and args.texture_preset != "off":
+            from bg_texopt import optimize
+
+            result.update(optimize(entry, out, args, render_options(args)))
+            inventory = result["audit"]
         else:
             source = baseline_frames = None
             package = None
@@ -602,6 +655,8 @@ def run(args):
                 if getattr(args, "baseline", None):
                     loaded = load_json(args.baseline)
                     snapshot = loaded.get("audit", loaded)
+                    if snapshot.get("inventoryMode") == "vram-header":
+                        raise ValueError("A vram-header audit has no geometry. Use a normal audit for --baseline.")
                     source = {"geometry": snapshot.get("geometry", snapshot)}
                 if getattr(args, "baseline_frames", None):
                     baseline_frames = args.baseline_frames.resolve(strict=True)
@@ -633,10 +688,11 @@ if __name__ == "__main__":
         if parsed.action == "relink-scan":
             parsed.scan_entry = blend_input(parsed.blend)
             parsed.inventory = cached_relink_audit(parsed, parsed.scan_entry)
-        launched = None if parsed.action == "_render" else launch_blender(parsed, argv)
+        launched = None if parsed.action in {"_render", "_batch-render"} else launch_blender(parsed, argv)
         code = run(parsed) if launched is None else launched
     except Exception as exc:
-        event("error", str(exc), status="ERROR")
+        if not argv or argv[0] != "_batch-render":
+            event("error", str(exc), status="ERROR")
         traceback.print_exc()
         code = 2
     # Blender's Python exit code only handles unhandled script exceptions.

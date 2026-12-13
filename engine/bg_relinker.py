@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Find missing resources and repair an isolated delivery copy."""
 
 from collections import defaultdict

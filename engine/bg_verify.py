@@ -16,7 +16,7 @@ import numpy as np
 from bg_audit import audit, issue, sequence_strips
 from bg_common import (MANIFEST, PROGRESS_PREFIX, blender_command, blender_env, checked_manifest, event,
                        generate_diff_heatmap, inside, load_json, open_scene, package_options, path_key, read_rgb,
-                       rgb_difference, runtime_directory, write_diff_heatmap, write_json)
+                       read_rgba, rgb_difference, runtime_directory, write_diff_heatmap, write_json)
 
 WARNING = re.compile(r"Cannot read|not found|Unable to open|\bMissing\b|Error loading|failed to (?:open|load)", re.I)
 
@@ -138,6 +138,8 @@ def render_worker(request):
     # Verification must leave both the source and every manifested byte untouched.
     for item in bpy.data.scenes:
         item.render.use_render_cache = False
+        if request.get("strict_ab"):
+            item.render.use_persistent_data = False
         if hasattr(item.render, "use_texture_cache"):
             item.render.use_texture_cache = False
             item.render.use_auto_generate_texture_cache = False
@@ -228,10 +230,36 @@ def render(entry, out, frames, options, refs, role, baseline=None, *, executable
             "warnings": warnings, **({"failure": load_json(failure)["code"]} if failure.exists() else {})}
 
 
-def analyze_render_pair(baseline, delivery):
+AB_LIMITS = {"mad_pct": .10, "changed_pixel_pct": .50, "max_diff_pct": 12., "alpha_changed_pct": .50}
+
+
+def ab_metrics(before, after):
+    """Return unrounded percentages. Rendered RGBA is measured in encoded PNG space."""
+    if (before.shape != after.shape or before.ndim != 3 or before.shape[2] != 4 or not before.size
+            or not np.isfinite(before).all() or not np.isfinite(after).all()):
+        raise ValueError("Invalid or mismatched RGBA frames")
+    delta, strength = rgb_difference(before[..., :3], after[..., :3])
+    alpha = np.abs(before[..., 3] * 255 - after[..., 3] * 255)
+    return {"mad_pct": float(delta.mean(dtype=np.float64)) * 100,
+            "changed_pixel_pct": float((strength > .02).mean()) * 100,
+            "max_diff_pct": float(strength.max()) * 100,
+            "alpha_changed_pct": float((alpha > 2).mean()) * 100}
+
+
+def _ab_frame(path):
+    # Recover exact 8-bit samples before subtraction (two alpha steps are allowed).
+    rgba = read_rgba(path, raw=True)
+    if not np.isfinite(rgba).all():
+        raise ValueError("Non-finite PNG frame")
+    return np.rint(rgba * 255).astype(np.float64) / 255
+
+
+def analyze_render_pair(baseline, delivery, *, strict=False):
     """Decode each generated PNG once, keeping at most one pair in memory."""
     before = {row["frame"]: row for row in baseline["frames"]}
     after = {row["frame"]: row for row in delivery["frames"]}
+    if strict and (len(before) != len(baseline["frames"]) or len(after) != len(delivery["frames"])):
+        delivery["failure"] = "DUPLICATE_SAMPLE"
     baseline_ready = baseline["exit_code"] == 0 and not baseline.get("failure")
     baseline_rows, delivery_rows = [], []
     baseline_error = delivery_error = None
@@ -240,7 +268,11 @@ def analyze_render_pair(baseline, delivery):
         if frame in before and baseline_error is None:
             try:
                 path = Path(before[frame]["image"])
-                rgb = read_rgb(path)
+                if strict:
+                    reference = _ab_frame(path)
+                    rgb = reference[..., :3]
+                else:
+                    rgb = read_rgb(path)
                 baseline_rows.append(analyze_frame(before[frame], rgb))
             except (OSError, RuntimeError, ValueError) as error:
                 baseline_error = error
@@ -250,12 +282,22 @@ def analyze_render_pair(baseline, delivery):
                 if compare and path is None:
                     raise FileNotFoundError(f"Missing baseline frame: {frame}")
                 row = after[frame]
-                delivery_rows.append(analyze_frame(row, read_rgb(row["image"]), path if compare else None,
-                                                   rgb if compare else None))
+                if strict:
+                    if not compare:
+                        raise ValueError("Unusable A/B baseline")
+                    candidate = _ab_frame(row["image"])
+                    raw = ab_metrics(reference, candidate)
+                    measured = analyze_frame(row, candidate[..., :3], path, rgb)
+                    measured.update({key: round(value, 4) for key, value in raw.items()})
+                    measured["exceeded"] = [key for key, limit in AB_LIMITS.items() if raw[key] > limit]
+                    delivery_rows.append(measured)
+                else:
+                    delivery_rows.append(analyze_frame(row, read_rgb(row["image"]), path if compare else None,
+                                                       rgb if compare else None))
             except (OSError, RuntimeError, ValueError) as error:
                 delivery_error = error
 
-    if baseline_ready and baseline_error is not None:
+    if not strict and baseline_ready and baseline_error is not None:
         # A failed baseline must not influence any delivery metric or its gate.
         delivery_rows, delivery_error = [], None
         try:
@@ -347,7 +389,7 @@ def should_render_sequential(source_audit, delivery):
 
 
 def verify(entry, root, out, options, source_audit=None, baseline_frames=None, initial_issues=(), zip_integrity=None,
-           *, preverified_manifest=None, known_hashes=None):
+           *, preverified_manifest=None, known_hashes=None, strict_ab=False):
     event("verify", "正在核对交付路径与工程完整性", path=str(entry))
     integrity = dict(zip_integrity) if zip_integrity is not None else None
     zip_fields = {"zip_integrity": integrity} if integrity is not None else {}
@@ -400,6 +442,8 @@ def verify(entry, root, out, options, source_audit=None, baseline_frames=None, i
     skip_reason = ""
     if any(i["code"] in {"PATH_ESCAPE", "USD_READ_FAILED", "MANIFEST_INVALID", "ZIP_TAMPERED"} for i in issues):
         skip_reason = "路径门禁拦截，未启动交付渲染。"
+    if strict_ab and (any(i["severity"] == "FAIL" for i in issues) or bundled_missing):
+        skip_reason = "双路验收前置检查未通过。"
     caches = [ref for inventory in (source_audit, delivery) if inventory
               for ref in inventory.get("references", []) if ref.get("cache_may_write")]
     if not skip_reason and caches:
@@ -411,6 +455,8 @@ def verify(entry, root, out, options, source_audit=None, baseline_frames=None, i
     if not skip_reason:
         if source_audit and source_audit.get("entry") and not bundled_missing:
             heavy = should_render_sequential(source_audit, delivery)
+            if strict_ab:
+                options = {**options, "strict_ab": True}
             if heavy:
                 # Release the parent Blender's loaded scene memory before spawning heavy Cycles children.
                 bpy.ops.wm.read_factory_settings(use_empty=True)
@@ -438,10 +484,10 @@ def verify(entry, root, out, options, source_audit=None, baseline_frames=None, i
                         ("baseline", Path(source_audit["entry"]), out / "baseline_retry", source_audit["references"]),
                         ("delivery", entry, out / "renders_retry", delivery["references"]),
                     ):
-                        if renders[role]["exit_code"] and not renders[role].get("failure"):
+                        if strict_ab or (renders[role]["exit_code"] and not renders[role].get("failure")):
                             renders[role] = render(target_entry, target_dir, frames, options, target_refs, role,
                                                    executable=bpy.app.binary_path, defer_analysis=True)
-            analyze_render_pair(renders["baseline"], renders["delivery"])
+            analyze_render_pair(renders["baseline"], renders["delivery"], strict=strict_ab)
             baseline_failure = renders["baseline"].get("failure")
             delivery_failure = renders["delivery"].get("failure")
             if renders["baseline"]["exit_code"] or (baseline_failure and baseline_failure != delivery_failure):
@@ -468,13 +514,15 @@ def verify(entry, root, out, options, source_audit=None, baseline_frames=None, i
             measures = {}
             if row["magenta_percent"] > magenta_limit:
                 measures["magenta"] = row["magenta_percent"]
-                if matches_baseline:
+                if strict_ab:
+                    warnings_found.append(f"洋红像素占 {measures['magenta']:.2f}%")
+                elif matches_baseline:
                     warnings_found.append(f"基线与交付画面均含相同洋红像素（{measures['magenta']:.2f}%），疑似刻意配色")
                 else:
                     findings.append(f"洋红像素占 {measures['magenta']:.2f}%")
             if row["black_percent"] >= 99.5:
                 measures["black"] = row["black_percent"]
-                if matches_baseline:
+                if matches_baseline and not strict_ab:
                     warnings_found.append(f"基线与交付画面均为纯黑帧（{measures['black']:.2f}%），疑似刻意黑场")
                 else:
                     findings.append(f"纯黑像素占 {measures['black']:.2f}%")

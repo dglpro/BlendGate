@@ -1,5 +1,12 @@
 # Changelog
 
+## v1.2.0
+
+- **Read-Only VRAM Ledger & Channel Classifier (`audit --vram-profile`)**: Zero-decode header probes (OpenImageIO + pure-Python bounded fallback for PNG, JPEG, TIFF LE/BE, EXR, Radiance HDR, packed images, and UDIM tiles), static GPU-equivalent Cycles/EEVEE texture & geometry/subsurf/instance estimation with explicit coverage gaps, and shader/world channel role classification (`HERO_COLOR`, `NORMAL`, `DATA_SCALAR`, `DISPLACEMENT_HEIGHT`, `HDRI_ENV`, `UNKNOWN_CONSERVATIVE`).
+- **Isolated Texture Downsampling & A/B Visual Verification (`pack-and-verify --texture-preset`)**: Content-aware downsampling (`conservative`, `balanced`, `aggressive`) strictly on an isolated delivery copy (source `.blend` stays 100% read-only) with linear color/alpha handling, tangent normal renormalization, 16-bit PNG & HALF/FLOAT EXR preservation, transactional UDIM/packed rewrite, and strict dual-render Cycles CPU A/B gate (`MAD ≤ 0.10%`, `Changed pixels ≤ 0.50%`, `Max diff ≤ 12.00%`, `Alpha diff ≤ 0.50%`) that blocks publication and ZIP export on rejection.
+- **Overnight Headless Render Queue (`bg_render_worker.py` + Process-Tree Supervisor)**: Isolated read-only preflight (rejecting writable caches, unbaked simulations, and Compositor File Output nodes), 16×16 real-render Cycles/EEVEE device validation, Win32 Job Object / macOS PGID process-tree containment, idle & hard monotonic timeouts, structural + pixel frame gates, two-phase atomic frame commits with SHA-256 receipts, circuit breaker, and crash/restart reconciliation.
+- **Desktop Workbench Typography & Layout Upgrade**: Scaled bilingual (`zh-CN` / `en-US`) Dark & Daylight Swiss-industrial UI (`1400×880` default window, zero-overflow verified at `1280×800`, compact density preserved), VRAM Estimate tab, Texture Downsampling & A/B metrics views, Production Render Queue workspace, close confirmation dialog while rendering, and updated HTML / A4 sign-off reports.
+
 ## v1.1.2
 
 - **ZIP Direct Verification & Integrity Hardening**: Strictly requires every in-package dependency consumed by Blender to be registered in `manifest.sha256.json` before awarding `VERIFIED` (revoking `VERIFIED` to `TAMPERED` if an unhashed extra asset is referenced). Added member-count and declared/streamed byte extraction budgets with automatic cleanup on abort.

@@ -1,6 +1,33 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Localizable copy for acceptance documents."""
 
 EN = {
+    "贴图降采样": "Texture downsampling", "仅处理交付副本": "Delivery copy only",
+    "已应用": "Applied", "已跳过": "Skipped", "已拒绝，未发布交付包": "Rejected · no package published",
+    "保守": "Conservative", "均衡": "Balanced", "激进": "Aggressive",
+    "显存估算": "GPU-equivalent estimate", "已知项": "Known subtotal", "覆盖范围": "Coverage",
+    "模型内完整": "Complete for model", "部分覆盖": "Partial", "不可用": "Unavailable",
+    "覆盖缺口": "Coverage gaps", "几何体": "Geometry", "实例": "Instances",
+    "显存为 GPU 等效估算，不代表实际峰值。1 MB = 1,000,000 字节。":
+        "GPU-equivalent estimates are not peak usage. 1 MB = 1,000,000 bytes.",
+    "实测文件大小": "Measured disk size", "未优化副本": "Unoptimized copy", "候选副本": "Candidate copy",
+    "贴图用途": "Texture role", "处理方式": "Decision", "尺寸变化": "Dimensions", "已缩小": "Resized",
+    "已保留": "Kept", "主色": "Color", "切线法线": "Tangent normal", "标量数据": "Scalar data",
+    "位移高度": "Displacement", "环境光": "Environment", "用途不明": "Unconfirmed",
+    "双路抽帧": "A/B samples", "帧": "Frame", "变化像素": "Changed pixels", "最大差值": "Max difference",
+    "透明度变化": "Alpha change", "未执行双路画面门禁。": "The optimization A/B gate was not run.",
+    "双路验收前置检查未通过。": "Dual-render preflight failed.",
+    "仅代表本次抽检帧与渲染条件，不保证像素无损。": "Applies only to the sampled frames and render settings. Not a lossless guarantee.",
+    "拒绝原因": "Rejection reason", "退化法线": "Degenerate normals",
+    "纯黑画面": "Black frame", "候选副本指纹": "Candidate fingerprint",
+    "合成器可能改变画面，抽帧无法验证。": "Compositor output cannot be verified by this sampling run.",
+    "未安装 OpenImageIO，保留 JPEG/TIFF 原文件。": "OpenImageIO is unavailable. JPEG/TIFF files were kept.",
+    "动态模拟无法通过稀疏抽帧验证。": "Sparse sampling cannot verify dynamic simulations.",
+    "序列器输出无法验证材质改动。": "Sequencer output cannot verify material changes.",
+    "缺少相机或使用了不支持的渲染引擎。": "Missing camera or unsupported engine.",
+    "引擎专用材质或动态节点无法验证。": "Engine-specific shaders or dynamic nodes cannot be verified.",
+    "抽检设置": "Sample settings", "每帧 {samples} 采样": "{samples} samples per frame",
+    "候选副本渲染": "Candidate render", "未优化交付副本渲染": "Unoptimized delivery render",
     "隔离瘦身": "Purge orphans", "农场规范": "Farm-safe",
     "节省 {bytes} 字节 · 清理 {count} 个孤立数据块": "{bytes} bytes saved · {count} orphan datablocks removed",
     "规范 {scenes} 个场景输出 · 重命名 {assets} 项资源": "{scenes} scene outputs normalized · {assets} assets renamed",
@@ -70,7 +97,25 @@ EN = {
     "与基线有差异的像素占 {value}%": "Pixels changed from baseline {value}%",
 }
 
+TEXTURE_LABELS = {
+    "VRAM_HEADER_UNKNOWN": ("无法确认图像元数据", "Unknown image metadata"),
+    "VRAM_METADATA_LIMIT": ("元数据超出读取预算", "Metadata budget exceeded"),
+    "VRAM_GEOMETRY_PARTIAL": ("几何体仅部分覆盖", "Partial geometry estimate"),
+    "TEXOPT_PROTECTED_ROLE": ("保留环境光或位移贴图", "Protected environment or displacement"),
+    "TEXOPT_SOURCE_UNSUPPORTED": ("格式或后端不支持", "Unsupported format or backend"),
+    "TEXOPT_NOT_OVERSIZE": ("尺寸未超预设上限", "Within preset size limit"),
+    "TEXOPT_ROLE_UNKNOWN": ("用途冲突或不明", "Conflicting or unconfirmed use"),
+    "TEXOPT_PRECISION_GUARD": ("无法确认精度或色彩一致", "Precision or color fidelity unconfirmed"),
+    "TEXOPT_UDIM_INCOMPLETE": ("瓦片不完整或不兼容", "Incomplete or incompatible UDIM set"),
+    "TEXOPT_MEMORY_LIMIT": ("处理内存超过 1 GiB", "Working set exceeds 1 GiB"),
+    "TEXOPT_PACK_GUARD": ("无法核对内嵌贴图或绑定", "Packed image or binding could not be verified"),
+    "TEXOPT_VISUAL_REJECTED": ("抽检帧超出画面阈值", "Sampled frame exceeded a visual limit"),
+    "TEXOPT_VERIFY_UNAVAILABLE": ("无法完成可靠的双路抽帧", "Reliable dual rendering unavailable"),
+    "TEXOPT_STAGE_INVALID": ("候选副本结构或指纹检查失败", "Candidate structure or integrity check failed"),
+}
+
 ISSUES_EN = {
+    **{key: (labels[1], labels[1]) for key, labels in TEXTURE_LABELS.items()},
     "VERSION_INCOMPATIBLE": ("Blender is too old for this project", "Open with the same or a newer Blender version than the one used to save it."),
     "MISSING_FILE": ("Missing resource", "Locate the original resource and relink it before delivery."),
     "MISSING_TILE": ("Missing UDIM tile", "Recover the listed tile and keep its tile number when relinking."),
